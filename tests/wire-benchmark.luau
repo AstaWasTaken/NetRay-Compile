@@ -46,7 +46,7 @@ local function run(schema, count, send)
     end
     for _, packet in sent do
         raw += buffer.len(packet[1])
-        compressed += #serde.compress("zstd", buffer.tostring(packet[1]))
+        compressed += #serde.compress("zstd", buffer.tostring(packet[1]), 3)
     end
 
     -- Includes building the test data, which is the same for every compiler version.

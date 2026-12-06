@@ -40,6 +40,7 @@ local collectDecodedLeafNames = Utilities.collectDecodedLeafNames
 local paramsHaveVariableLength = Utilities.paramsHaveVariableLength
 local fixedBytesForCanonicalParams = Utilities.fixedBytesForCanonicalParams
 
+local emitWriteFlags = Emitters.emitWriteFlags
 local emitCodecFunctions = Emitters.emitCodecFunctions
 local emitSkipFunction = Emitters.emitSkipFunction
 local emitPassthroughValidator = Emitters.emitPassthroughValidator
@@ -1068,6 +1069,10 @@ local function generateRuntime(schema: Analyzer.AnalyzedSchema, isServer: boolea
             or messageClientCallbackTypeName(info.apiBase, message.category)
         local requestDecodePlans = buildDecodedParamPlans(info.serializedParams, schema.structByName, decodeStructMode)
         local requestDecodedVars = collectDecodedLeafNames(requestDecodePlans)
+        local wireParams, wireStructs, wireFlags = info.serializedParams, schema.structByName, {}
+        if message.compression ~= "Fields" then -- Fields compares each parameter's own bytes.
+            wireParams, wireStructs, wireFlags = Utilities.packFlags(info.serializedParams, schema.structByName)
+        end
 
         addLine(lines, 0, "do")
         addLine(lines, 0, ("local %s: %s = {} :: %s"):format(symbol, apiTypeName, apiTypeName))
@@ -1083,32 +1088,35 @@ local function generateRuntime(schema: Analyzer.AnalyzedSchema, isServer: boolea
             decodeRequestName,
             messageIdConst,
             messageIdWidth,
-            info.serializedParams,
+            wireParams,
             info.fullName,
             validateLevel,
-            schema.structByName,
+            wireStructs,
             includeRequestEncode and (isServer or message.category == "function"), -- Client events encode inline in Fire.
             includeRequestDecode,
-            decodeStructMode
+            decodeStructMode,
+            wireFlags
         )
 
         if message.category == "function" then
             if returnNeedsPassValidation then
                 emitPassthroughValidator(lines, responsePassValidator, info.passthroughReturns, validateLevel)
             end
+            local returnParams, returnStructs, returnFlags = Utilities.packFlags(info.serializedReturns, schema.structByName)
             emitCodecFunctions(
                 lines,
                 encodeResponseName,
                 decodeResponseName,
                 messageIdConst,
                 messageIdWidth,
-                info.serializedReturns,
+                returnParams,
                 info.fullName .. " return",
                 validateLevel,
-                schema.structByName,
+                returnStructs,
                 true,
                 true,
-                "Table"
+                "Table",
+                returnFlags
             )
         end
 
@@ -1131,9 +1139,10 @@ local function generateRuntime(schema: Analyzer.AnalyzedSchema, isServer: boolea
             local queueName = message.category == "unreliable" and "Unreliable" or "Reliable"
             local categoryMaxPass = schema.maxPassArgs[message.category]
             local eventCallbackType = callbackTypeName
-            local usesCanonicalLayout = paramsHaveVariableLength(info.serializedParams, schema.structByName)
-            local canonicalFixedSize = usesCanonicalLayout and fixedBytesForCanonicalParams(info.serializedParams, schema.structByName) or 0
-            local canUseFlatSize = (not usesCanonicalLayout) and canEmitFlatTopLevelSize(info.serializedParams, schema.structByName)
+            local usesCanonicalLayout = paramsHaveVariableLength(wireParams, wireStructs)
+            local canonicalFixedSize = usesCanonicalLayout and fixedBytesForCanonicalParams(wireParams, wireStructs) or 0
+            local canUseFlatSize = (not usesCanonicalLayout) and canEmitFlatTopLevelSize(wireParams, wireStructs)
+            local headerBytes = messageIdWidth.bytes + #wireFlags
             local canEmitFire = includeRequestEncode
             local canEmitOn = includeRequestDecode
             local skipName = "Skip_" .. symbol
@@ -1192,7 +1201,7 @@ local function generateRuntime(schema: Analyzer.AnalyzedSchema, isServer: boolea
             end
 
             if canEmitOn and (message.max ~= nil or requestNeedsPassValidation or (isServer and message.rate ~= nil and message.compression == nil)) then
-                emitSkipFunction(lines, skipName, info.serializedParams, info.fullName, validateLevel, schema.structByName)
+                emitSkipFunction(lines, skipName, wireParams, info.fullName, validateLevel, wireStructs, wireFlags)
             end
 
             if canEmitFire then
@@ -1219,8 +1228,8 @@ local function generateRuntime(schema: Analyzer.AnalyzedSchema, isServer: boolea
                 if usesCanonicalLayout then
                     addLine(lines, 1, "local __nr_prefixSize = 0")
                     addLine(lines, 1, "local __nr_varSize = 0")
-                    for serializedIndex = 1, #info.serializedParams do
-                        local serializedParam = info.serializedParams[serializedIndex]
+                    for serializedIndex = 1, #wireParams do
+                        local serializedParam = wireParams[serializedIndex]
                         emitCanonicalSizeForType(
                             lines,
                             fireSizeState,
@@ -1231,18 +1240,18 @@ local function generateRuntime(schema: Analyzer.AnalyzedSchema, isServer: boolea
                             "__nr_varSize",
                             1,
                             validateLevel,
-                            schema.structByName,
+                            wireStructs,
                             fireStringLenHints
                         )
                     end
                     if canonicalFixedSize == 0 then
-                        addLine(lines, 1, ("local __nr_totalSize = %d + __nr_prefixSize + __nr_varSize"):format(messageIdWidth.bytes))
+                        addLine(lines, 1, ("local __nr_totalSize = %d + __nr_prefixSize + __nr_varSize"):format(headerBytes))
                     else
                         addLine(
                             lines,
                             1,
                             ("local __nr_totalSize = %d + __nr_prefixSize + %d + __nr_varSize"):format(
-                                messageIdWidth.bytes,
+                                headerBytes,
                                 canonicalFixedSize
                             )
                         )
@@ -1251,19 +1260,19 @@ local function generateRuntime(schema: Analyzer.AnalyzedSchema, isServer: boolea
                     emitFlatTopLevelSize(
                         lines,
                         fireSizeState,
-                        info.serializedParams,
+                        wireParams,
                         serializedNames,
                         info.fullName,
                         "__nr_totalSize",
-                        messageIdWidth.bytes,
+                        headerBytes,
                         validateLevel,
                         fireStringLenHints,
-                        schema.structByName
+                        wireStructs
                     )
                 else
-                    addLine(lines, 1, ("local __nr_totalSize = %d"):format(messageIdWidth.bytes))
-                    for serializedIndex = 1, #info.serializedParams do
-                        local serializedParam = info.serializedParams[serializedIndex]
+                    addLine(lines, 1, ("local __nr_totalSize = %d"):format(headerBytes))
+                    for serializedIndex = 1, #wireParams do
+                        local serializedParam = wireParams[serializedIndex]
                         emitSizeForType(
                             lines,
                             fireSizeState,
@@ -1273,7 +1282,7 @@ local function generateRuntime(schema: Analyzer.AnalyzedSchema, isServer: boolea
                             "__nr_totalSize",
                             1,
                             validateLevel,
-                            schema.structByName,
+                            wireStructs,
                             fireStringLenHints
                         )
                     end
@@ -1317,17 +1326,18 @@ local function generateRuntime(schema: Analyzer.AnalyzedSchema, isServer: boolea
 
                 addLine(lines, 1, ("local __nr_payload = %s_ARENA"):format(queueUpper))
                 addLine(lines, 1, ("%s(__nr_payload, __nr_base, %s)"):format(messageIdWidth.writer, messageIdConst))
+                emitWriteFlags(lines, wireFlags, "__nr_payload", "__nr_base + ", messageIdWidth.bytes)
                 local fireWriteState: EmitState = { tempIndex = fireSizeState.tempIndex }
                 if usesCanonicalLayout then
-                    addLine(lines, 1, ("local __nr_prefix = __nr_base + %d"):format(messageIdWidth.bytes))
+                    addLine(lines, 1, ("local __nr_prefix = __nr_base + %d"):format(headerBytes))
                     addLine(lines, 1, "local __nr_fixed = __nr_prefix + __nr_prefixSize")
                     if canonicalFixedSize == 0 then
                         addLine(lines, 1, "local __nr_var = __nr_fixed")
                     else
                         addLine(lines, 1, ("local __nr_var = __nr_fixed + %d"):format(canonicalFixedSize))
                     end
-                    for serializedIndex = 1, #info.serializedParams do
-                        local serializedParam = info.serializedParams[serializedIndex]
+                    for serializedIndex = 1, #wireParams do
+                        local serializedParam = wireParams[serializedIndex]
                         emitWriteCanonicalForType(
                             lines,
                             fireWriteState,
@@ -1338,21 +1348,21 @@ local function generateRuntime(schema: Analyzer.AnalyzedSchema, isServer: boolea
                             "__nr_fixed",
                             "__nr_var",
                             1,
-                            schema.structByName,
+                            wireStructs,
                             fireStringLenHints
                         )
                     end
                 else
-                    addLine(lines, 1, ("local __nr_p = __nr_base + %d"):format(messageIdWidth.bytes))
+                    addLine(lines, 1, ("local __nr_p = __nr_base + %d"):format(headerBytes))
                     emitWriteParamsWithFixedBlocks(
                         lines,
                         fireWriteState,
-                        info.serializedParams,
+                        wireParams,
                         serializedNames,
                         "__nr_payload",
                         "__nr_p",
                         1,
-                        schema.structByName,
+                        wireStructs,
                         fireStringLenHints
                     )
                 end

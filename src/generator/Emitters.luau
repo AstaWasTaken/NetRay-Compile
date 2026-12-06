@@ -321,7 +321,9 @@ local function emitSizeForType(
             emitError(lines, depth + 1, validateLevel, label .. " must be boolean", "ERR_TYPE")
             addLine(lines, depth, "end")
         end
-        addLine(lines, depth, ("%s += 1"):format(sizeVar))
+        if typeDef.flag == nil then
+            addLine(lines, depth, ("%s += 1"):format(sizeVar))
+        end
         return
     end
 
@@ -891,6 +893,7 @@ local function emitWriteForType(
     end
 
     if kind == "bool" then
+        if typeDef.flag ~= nil then return end
         addLine(lines, depth, ("writeu8(%s, %s, %s and 1 or 0)"):format(bufferVar, offsetVar, valueExpr))
         addLine(lines, depth, ("%s += 1"):format(offsetVar))
         return
@@ -1305,6 +1308,7 @@ local function emitWriteFixedToBlock(
         return
     end
     if kind == "bool" then
+        if typeDef.flag ~= nil then return end
         addLine(lines, depth, ("writeu8(%s, %s, %s and 1 or 0)"):format(bufferVar, writeOffset, valueExpr))
         return
     end
@@ -1353,6 +1357,10 @@ local function emitReadFixedFromBlock(
     end
 
     if kind == "bool" then
+        if typeDef.flag ~= nil then
+            addLine(lines, depth, ("%s = %s ~= 0"):format(targetVar, typeDef.flag))
+            return
+        end
         local rawBool = nextTemp(state, "rawBool")
         addLine(lines, depth, ("local %s = readu8(%s, %s)"):format(rawBool, payloadVar, readOffset))
         if isValidateBasicOrFull(validateLevel) then
@@ -1495,6 +1503,10 @@ local function emitReadForType(
     end
 
     if kind == "bool" then
+        if typeDef.flag ~= nil then
+            addLine(lines, depth, ("%s = %s ~= 0"):format(targetVar, typeDef.flag))
+            return
+        end
         local boolNext = nextTemp(state, "boolNext")
         local rawBool = nextTemp(state, "rawBool")
         addLine(lines, depth, ("local %s = %s + 1"):format(boolNext, offsetVar))
@@ -2137,6 +2149,7 @@ local function emitSkipForType(
     end
 
     if kind == "bool" then
+        if typeDef.flag ~= nil then return end
         local nextOffset = nextTemp(state, "skipBoolNext")
         addLine(lines, depth, ("local %s = %s + 1"):format(nextOffset, offsetVar))
         addLine(lines, depth, ("if %s > %s then"):format(nextOffset, payloadLengthVar))
@@ -2665,7 +2678,9 @@ local function emitCanonicalSizeForType(
         if valueType == nil then
             error(("Optional type is missing inner value for %s"):format(label))
         end
-        addLine(lines, depth, ("%s += 1"):format(prefixSizeVar))
+        if typeDef.flag == nil then
+            addLine(lines, depth, ("%s += 1"):format(prefixSizeVar))
+        end
         addLine(lines, depth, ("if %s ~= nil then"):format(valueExpr))
         emitSizeForType(lines, state, valueType, valueExpr, label, varSizeVar, depth + 1, validateLevel, structByName, nil)
         addLine(lines, depth, "end")
@@ -2890,6 +2905,7 @@ local function emitWriteCanonicalForType(
     end
 
     if kind == "bool" then
+        if typeDef.flag ~= nil then return end
         addLine(lines, depth, ("writeu8(%s, %s, %s and 1 or 0)"):format(bufferVar, fixedVar, valueExpr))
         addLine(lines, depth, ("%s += 1"):format(fixedVar))
         return
@@ -2940,6 +2956,12 @@ local function emitWriteCanonicalForType(
         local valueType = (typeDef.value :: any) :: Ast.Type?
         if valueType == nil then
             error("Optional type missing value type for canonical write path")
+        end
+        if typeDef.flag ~= nil then
+            addLine(lines, depth, ("if %s ~= nil then"):format(valueExpr))
+            emitWriteForType(lines, state, valueType, valueExpr, bufferVar, varVar, depth + 1, structByName, nil)
+            addLine(lines, depth, "end")
+            return
         end
         addLine(lines, depth, ("if %s == nil then"):format(valueExpr))
         addLine(lines, depth + 1, ("writeu8(%s, %s, 0)"):format(bufferVar, prefixVar))
@@ -3130,6 +3152,10 @@ local function emitDecodeCanonicalPrefixForType(
     end
 
     if kind == "optional" then
+        if typeDef.flag ~= nil then
+            metas[#metas + 1] = { kind = "optional", valueVar = typeDef.flag }
+            return
+        end
         local tagVar = nextTemp(state, "optionalTag")
         local tagNext = nextTemp(state, "optionalTagNext")
         addLine(lines, depth, ("local %s = %s + 1"):format(tagNext, prefixVar))
@@ -3268,6 +3294,10 @@ local function emitDecodeCanonicalDataForType(
     end
 
     if kind == "bool" then
+        if typeDef.flag ~= nil then
+            addLine(lines, depth, ("%s = %s ~= 0"):format(targetVar, typeDef.flag))
+            return
+        end
         local rawBool = nextTemp(state, "rawBool")
         addLine(lines, depth, ("local %s = readu8(%s, %s)"):format(rawBool, payloadVar, fixedVar))
         addLine(lines, depth, ("%s += 1"):format(fixedVar))
@@ -3504,6 +3534,7 @@ local function emitSkipCanonicalDataForType(
     end
 
     if kind == "bool" then
+        if typeDef.flag ~= nil then return end
         if isValidateBasicOrFull(validateLevel) then
             local rawBool = nextTemp(state, "skipRawBool")
             addLine(lines, depth, ("local %s = readu8(%s, %s)"):format(rawBool, payloadVar, fixedVar))
@@ -3831,7 +3862,7 @@ local function emitFlatSizeForType(
             emitError(lines, 2, validateLevel, label .. " must be boolean", "ERR_TYPE")
             addLine(lines, 1, "end")
         end
-        terms[#terms + 1] = "1"
+        terms[#terms + 1] = if typeDef.flag ~= nil then "0" else "1"
         return
     end
 
@@ -3961,6 +3992,32 @@ local function emitFlatTopLevelSize(
     end
 end
 
+local function emitWriteFlags(lines: { string }, flags: { string }, bufferVar: string, offset: string, firstByte: number)
+    for index, expression in flags do
+        addLine(lines, 1, ("writeu8(%s, %s%d, %s)"):format(bufferVar, offset, firstByte + index - 1, expression))
+    end
+end
+
+-- blockVar is the start of a fixed block whose bounds are already checked.
+local function emitReadFlags(lines: { string }, flags: { string }, label: string, validateLevel: Analyzer.ValidateLevel, blockVar: string?)
+    if #flags == 0 then return end
+    if blockVar == nil then
+        addLine(lines, 1, ("if offset + %d > payloadLength then"):format(#flags))
+        emitError(lines, 2, validateLevel, label .. " out of bounds", "ERR_BOUNDS")
+        addLine(lines, 1, "end")
+    end
+    for index in flags do
+        addLine(lines, 1, ("local flags%d = readu8(payload, %s)"):format(index, offsetExpr(blockVar or "offset", index - 1)))
+    end
+    if blockVar == nil then addLine(lines, 1, ("offset += %d"):format(#flags)) end
+    local _, lastBits = flags[#flags]:gsub(" or 0%)", "")
+    if lastBits < 8 and isValidateBasicOrFull(validateLevel) then
+        addLine(lines, 1, ("if flags%d >= %d then"):format(#flags, 2 ^ lastBits))
+        emitError(lines, 2, validateLevel, label .. " invalid flags", "ERR_TAG")
+        addLine(lines, 1, "end")
+    end
+end
+
 local function emitCodecFunctions(
     lines: { string },
     encodeName: string,
@@ -3973,11 +4030,12 @@ local function emitCodecFunctions(
     structByName: { [string]: Ast.Struct },
     includeEncode: boolean,
     includeDecode: boolean,
-    decodeStructMode: DecodeStructMode
+    decodeStructMode: DecodeStructMode,
+    flags: { string }
 )
     local usesCanonicalLayout = paramsHaveVariableLength(params, structByName)
     local canonicalFixedSize = usesCanonicalLayout and fixedBytesForCanonicalParams(params, structByName) or 0
-    local baseBytes = messageIdWidth.bytes
+    local baseBytes = messageIdWidth.bytes + #flags
 
     if includeEncode then
         local encodeArgs = paramNames(params)
@@ -4045,6 +4103,7 @@ local function emitCodecFunctions(
         addLine(lines, 1, "if totalSize > MaxBatchBytes then error(ERR_BOUNDS) end")
         addLine(lines, 1, "local payload = create(totalSize)")
         addLine(lines, 1, ("%s(payload, 0, %s)"):format(messageIdWidth.writer, messageIdConst))
+        emitWriteFlags(lines, flags, "payload", "", messageIdWidth.bytes)
 
         if usesCanonicalLayout then
             addLine(lines, 1, ("local prefixOffset = %d"):format(baseBytes))
@@ -4097,6 +4156,10 @@ local function emitCodecFunctions(
             end
         end
         local decodeVars = collectDecodedLeafNames(decodePlans)
+        local flagsInBlock = not usesCanonicalLayout and #flags > 0 and fixedBytesForType(decodeLeaves[1].typeDef) ~= nil
+        if not flagsInBlock then
+            emitReadFlags(lines, flags, labelPrefix, validateLevel)
+        end
 
         if usesCanonicalLayout then
             local prefixCursor = nextTemp(decodeState, "prefixCursor")
@@ -4154,7 +4217,8 @@ local function emitCodecFunctions(
             local decodeIndex = 1
             while decodeIndex <= #decodeLeaves do
                 local blockStartIndex = decodeIndex
-                local blockBytes = 0
+                local flagBytes = if flagsInBlock and decodeIndex == 1 then #flags else 0
+                local blockBytes = flagBytes
                 while decodeIndex <= #decodeLeaves do
                     local fieldBytes = fixedBytesForType(decodeLeaves[decodeIndex].typeDef)
                     if fieldBytes == nil then
@@ -4164,21 +4228,26 @@ local function emitCodecFunctions(
                     decodeIndex += 1
                 end
 
-                if blockBytes > 0 then
+                if decodeIndex > blockStartIndex then
                     local blockVar = nextTemp(decodeState, "fixedBlock")
                     local blockNext = nextTemp(decodeState, "fixedBlockNext")
-                    emitReserveInline(
-                        lines,
-                        1,
-                        "offset",
-                        "payloadLength",
-                        tostring(blockBytes),
-                        blockVar,
-                        blockNext,
-                        validateLevel,
-                        labelPrefix
-                    )
-                    local blockOffset = 0
+                    if blockBytes > 0 then
+                        emitReserveInline(
+                            lines,
+                            1,
+                            "offset",
+                            "payloadLength",
+                            tostring(blockBytes),
+                            blockVar,
+                            blockNext,
+                            validateLevel,
+                            labelPrefix
+                        )
+                    end
+                    if flagBytes > 0 then
+                        emitReadFlags(lines, flags, labelPrefix, validateLevel, blockVar)
+                    end
+                    local blockOffset = flagBytes
                     for paramIndex = blockStartIndex, decodeIndex - 1 do
                         local param = decodeLeaves[paramIndex]
                         emitReadFixedFromBlock(
@@ -4238,13 +4307,15 @@ local function emitSkipFunction(
     params: { Ast.Param },
     labelPrefix: string,
     validateLevel: Analyzer.ValidateLevel,
-    structByName: { [string]: Ast.Struct }
+    structByName: { [string]: Ast.Struct },
+    flags: { string }
 )
     local usesCanonicalLayout = paramsHaveVariableLength(params, structByName)
     local canonicalFixedSize = usesCanonicalLayout and fixedBytesForCanonicalParams(params, structByName) or 0
 
     addLine(lines, 0, ("local function %s(payload, payloadLength, offset, decodeBudget)"):format(skipName))
     emitDecodeBudget(lines, params, structByName)
+    emitReadFlags(lines, flags, labelPrefix, validateLevel)
 
     local skipState: EmitState = { tempIndex = 0 }
     if usesCanonicalLayout then
@@ -4326,6 +4397,7 @@ return {
     emitWriteCanonicalForType = emitWriteCanonicalForType,
     canEmitFlatTopLevelSize = canEmitFlatTopLevelSize,
     emitFlatTopLevelSize = emitFlatTopLevelSize,
+    emitWriteFlags = emitWriteFlags,
     emitCodecFunctions = emitCodecFunctions,
     emitSkipFunction = emitSkipFunction,
     emitPassthroughValidator = emitPassthroughValidator,

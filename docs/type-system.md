@@ -66,7 +66,8 @@ With `Validate = Off`, a value outside its declared range can arrive as a differ
 **Notes:**
 - Bare floating-point types use IEEE 754 values. Declared numeric ranges are checked; a bounded float rejects NaN.
 - `f16` rounds to the nearest representable half-precision value with ties to even and preserves signed zero.
-- A standalone `bool` uses one byte. Boolean arrays, fixed arrays and sets are bit-packed.
+- Two or more `bool` values and `optional` tags in one message share bytes, eight per byte. This covers event and function values and the named structs directly inside them. Elsewhere, such as in structs inside arrays, maps or optionals, inline structs, and events with `Compression: Fields`, each uses one byte.
+- Boolean arrays, fixed arrays and sets are bit-packed.
 
 ## String Bounds
 Strings can be bounded or unbounded.

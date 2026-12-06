@@ -576,6 +576,49 @@ local function fieldAccessExpr(valueExpr: string, fieldName: string): string
     return ("%s[%q]"):format(valueExpr, fieldName)
 end
 
+-- Moves top-level booleans and optional tags, including those in directly nested structs, into shared flag bytes.
+-- Returns marked copies of the params and structs, and the expression that writes each flag byte.
+local function packFlags(
+    params: { Ast.Param },
+    structByName: { [string]: Ast.Struct }
+): ({ Ast.Param }, { [string]: Ast.Struct }, { string })
+    local structs = table.clone(structByName)
+    local bits: { string } = {}
+    local function pack(fields: { Ast.Param }, names: { string }): { Ast.Param }
+        local packed: { Ast.Param } = {}
+        for index, field in fields do
+            local typeDef = table.clone(field.type)
+            local kind = normalizeTypeKind(typeDef.kind)
+            local structDecl = structByName[kind]
+            if kind == "bool" or kind == "optional" then
+                local mask = 2 ^ (#bits % 8)
+                typeDef.flag = ("band(flags%d, %d)"):format(#bits // 8 + 1, mask)
+                bits[#bits + 1] = ("(%s%s and %d or 0)"):format(names[index], if kind == "bool" then "" else " ~= nil", mask)
+            elseif structDecl ~= nil then
+                local fieldNames: { string } = {}
+                for fieldIndex, structField in structDecl.fields do
+                    fieldNames[fieldIndex] = fieldAccessExpr(names[index], structField.name)
+                end
+                local fieldsPacked = pack(structDecl.fields, fieldNames)
+                -- Each use of a struct has its own bits, so it needs its own copy.
+                typeDef.kind = ("%s#%d#%d"):format(kind, #bits, index)
+                structs[typeDef.kind] = { name = structDecl.name, fields = fieldsPacked }
+            end
+            packed[index] = { name = field.name, type = typeDef }
+        end
+        return packed
+    end
+    local packedParams = pack(params, paramNames(params))
+    if #bits < 2 then
+        return params, structByName, {}
+    end
+    local flags: { string } = {}
+    for first = 1, #bits, 8 do
+        flags[#flags + 1] = table.concat(bits, " + ", first, math.min(first + 7, #bits))
+    end
+    return packedParams, structs, flags
+end
+
 local function expandDecodeParams(
     params: { Ast.Param },
     structByName: { [string]: Ast.Struct },
@@ -708,7 +751,7 @@ local function fixedBytesForType(typeDef: Ast.Type): number?
         return primitiveBytes
     end
     if kind == "bool" then
-        return 1
+        return if typeDef.flag ~= nil then 0 else 1
     end
     return nil
 end
@@ -729,7 +772,7 @@ local function computeFixedByteSize(
         return primitiveBytes
     end
     if kind == "bool" then
-        return 1
+        return if typeDef.flag ~= nil then 0 else 1
     end
     -- Variable-length types: always nil
     if kind == "string" or kind == "array" or kind == "map" or kind == "optional" then
@@ -785,7 +828,7 @@ local function fixedTypeHasUnpackedBoolTag(
 ): boolean
     local kind = normalizeTypeKind(typeDef.kind)
     if kind == "bool" then
-        return true
+        return typeDef.flag == nil
     end
     if PRIMITIVE_BYTES[kind] ~= nil then
         return false
@@ -901,7 +944,7 @@ local function fixedBytesForCanonicalType(
         return primitiveBytes
     end
     if kind == "bool" then
-        return 1
+        return if typeDef.flag ~= nil then 0 else 1
     end
     -- Fixed arrays are written and read in the variable section, like every other collection.
     if kind == "string" or kind == "array" or kind == "fixedarray" or kind == "map" or kind == "optional" then
@@ -982,6 +1025,7 @@ return {
     paramNames = paramNames,
     luauTypeFieldKey = luauTypeFieldKey,
     fieldAccessExpr = fieldAccessExpr,
+    packFlags = packFlags,
     expandDecodeParams = expandDecodeParams,
     buildDecodedParamPlans = buildDecodedParamPlans,
     collectDecodedLeafNames = collectDecodedLeafNames,

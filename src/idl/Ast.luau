@@ -20,6 +20,7 @@ export type Type = {
     fields: { any }?,
     variants: { any }?,
     tag: string?,
+    flag: string?, -- Generator only: reads this bool or optional tag from the message's flag bytes.
 }
 
 export type Param = {

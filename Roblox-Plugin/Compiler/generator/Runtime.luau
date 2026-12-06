@@ -659,6 +659,11 @@ local function emitCommonRuntimePreamble(lines: { string }, schema: Analyzer.Ana
     addLine(lines, 0, "local ReplicatedStorage = game:GetService(\"ReplicatedStorage\")")
     if isServer then
         addLine(lines, 0, "local Players = game:GetService(\"Players\")")
+        addLine(lines, 0, "-- Roblox can collect the last reference to a connected Player, which would empty the weak tables below.")
+        addLine(lines, 0, "local ConnectedPlayers = {}")
+        addLine(lines, 0, "Players.PlayerAdded:Connect(function(player) ConnectedPlayers[player] = true end)")
+        addLine(lines, 0, "Players.PlayerRemoving:Connect(function(player) ConnectedPlayers[player] = nil end)")
+        addLine(lines, 0, "for _, player in Players:GetPlayers() do ConnectedPlayers[player] = true end")
     end
     addLine(lines, 0, "")
 

@@ -220,3 +220,28 @@ do
     assert(not string.find(out.client, "Encode_", 1, true))
 end
 print("PASS no dead generated code")
+
+-- Per-player limits and histories are weak tables, so the runtime must hold each player until they leave.
+do
+    local _, _, _, services = loadRuntime(Compiler.compile("event Ping { From: Client, Rate: 1, Burst: 1 }").server)
+    local probe = setmetatable({}, { __mode = "k" })
+    local function remaining()
+        for _ = 1, 1000 do
+            local garbage = {}
+            for index = 1, 5000 do garbage[index] = {} end
+        end
+        local count = 0
+        for _ in probe do count += 1 end
+        return count
+    end
+    local function join()
+        local player = {}
+        probe[player] = true
+        services.Players.PlayerAdded.callback(player)
+    end
+    for _ = 1, 20 do join() end
+    assert(remaining() == 20, "a connected player's state was collected")
+    for player in table.clone(probe) do services.Players.PlayerRemoving.callback(player) end
+    assert(remaining() < 5, "players who left are still held")
+    print("PASS connected players keep their limits")
+end

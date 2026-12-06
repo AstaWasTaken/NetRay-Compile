@@ -13,6 +13,9 @@ local output = compile()
 local server, remotes, _, _, warnings = loadRuntime(output.server)
 local clientA, _, packetsA = loadRuntime(output.client)
 local clientB, _, packetsB = loadRuntime(output.client)
+assert(#packetsA == 1 and packetsA[1].n == 0, "a loaded client must announce itself")
+table.clear(packetsA)
+table.clear(packetsB)
 local received = {}
 server.State.On(function(player, a, b, c) received[#received + 1] = {player, a, b, c} end)
 server.Label.On(function(player, text) received[#received + 1] = {player, text} end)
@@ -47,6 +50,7 @@ local bounded = compile("option ReceiveCallsPerSecond = 1; option ReceiveCallBur
 local now = 0
 local boundedServer, boundedRemotes, _, _, boundedWarnings = loadRuntime(bounded.server, nil, {clock = function() return now end})
 local boundedClient, _, boundedPackets = loadRuntime(bounded.client)
+table.clear(boundedPackets)
 local values = {}
 boundedServer.State.On(function(_, value) values[#values + 1] = value end)
 for sequence = 1, 3 do
@@ -80,6 +84,7 @@ print("PASS compressed event rate drops preserve later records")
 local capped = compile("option MaxBatchBytes = 20; option MaxBatchMessages = 2;")
 local cappedClient, _, cappedPackets = loadRuntime(capped.client)
 local cappedServer, cappedRemotes, _, _, cappedWarnings = loadRuntime(capped.server)
+table.clear(cappedPackets)
 local count = 0
 cappedServer.State.On(function() count += 1 end)
 for i = 1, 20 do cappedClient.State.Fire(i, i, i) end

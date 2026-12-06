@@ -89,7 +89,8 @@ assert(limitedCount == 1 and allowedCount == 1, "rate rejection must only drop i
 print("PASS event rejection preserves unrelated events")
 
 local compressed = compile("event Value { From: Server, Compression: Repeat, Data: string<64> }")
-local compressedServer, _, compressedPackets = loadRuntime(compressed.server,nil,options({a,b}))
+local compressedServer, compressedServerRemotes, compressedPackets = loadRuntime(compressed.server,nil,options({a,b}))
+for _, player in {a,b} do compressedServerRemotes.NetRay_RELIABLE.OnServerEvent.callback(player) end -- Both clients are listening.
 local compressedClient, compressedRemote = loadRuntime(compressed.client)
 local compressedValues = {}
 compressedClient.Value.On(function(value) compressedValues[#compressedValues+1] = value end)
@@ -158,13 +159,14 @@ atomicRemote.NetRay_RELIABLE.OnServerEvent.callback(a,atomicSent[1][1])
 assert(table.concat(atomicValues,",")=="1,3", "failed write corrupted committed queue")
 print("PASS atomic outgoing queue writes")
 
-local removalServer, _, removalPackets, removalServices = loadRuntime(compressed.server,nil,options({a}))
+local removalServer, removalRemotes, removalPackets, removalServices = loadRuntime(compressed.server,nil,options({a}))
+removalRemotes.NetRay_RELIABLE.OnServerEvent.callback(a) -- The client is listening.
 removalServer.Value.Fire(a,"same value")
 removalServer.StepReplication()
 removalServices.Players.PlayerRemoving.callback(a)
 removalServer.Value.Fire(a,"same value")
 removalServer.StepReplication()
-assert(buffer.readu8(removalPackets[2][1],1)==0, "removed player retained stale compression cache")
+assert(buffer.readu8(removalPackets[2][1],1)==3, "removed player retained stale compression cache")
 print("PASS player removal clears compression state")
 
 local reset = compile("option MaxBatchBytes = 16; option MaxUnreliableBytes = 16; event First { From: Server, Compression: Repeat, Data: string<8> } event Second { From: Server, Compression: Repeat, Data: string<8> }")
@@ -228,13 +230,15 @@ failingRemotes.NetRay_RELIABLE.FireClient=function(self,target,...)
     if target==a and failTarget then error("injected transport failure") end
     fireClient(self,target,...)
 end
+failingRemotes.NetRay_RELIABLE.OnServerEvent.callback(a)
+failingRemotes.NetRay_RELIABLE.OnServerEvent.callback(b)
 failingServer.Value.FireAll("same value")
 failingServer.StepReplication()
 assert(#failingPackets==1 and failingPackets[1].target==b,"failed recipient suppressed other recipients")
 failTarget=false
 failingServer.Value.Fire(a,"same value")
 failingServer.StepReplication()
-assert(buffer.readu8(failingPackets[2][1],1)==0,"failed transport advanced baseline")
+assert(buffer.readu8(failingPackets[2][1],1)==3,"failed transport advanced baseline")
 assert(failingServer.Stats.GetReliableDropped()==1,"failed transport needs explicit drop count")
 print("PASS target transport failure isolation")
 

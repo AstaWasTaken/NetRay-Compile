@@ -1,0 +1,96 @@
+local Compiler = require("../src/Compiler")
+local loadRuntime = require("./RuntimeHarness")
+
+local output = Compiler.compile([[
+event State { From: Server, Call: SingleSync, Compression: Fields, Data: (u32, u32, u32) }
+event Label { From: Server, Call: SingleSync, Compression: Repeat, Data: string }
+event Plain { From: Server, Call: SingleSync, Data: u8 }
+]])
+
+-- A server and one client joined by a connection the test controls. deliver() carries one round trip.
+local function connect()
+    local now = 0
+    local player = { IsA = function(_, name) return name == "Player" end }
+    local options = { players = { player }, clock = function() return now end, typeof = function(value)
+        return if value == player then "Instance" else type(value)
+    end }
+    local server, serverRemotes, down, services = loadRuntime(output.server, nil, options)
+    local client, clientRemotes, up, _, warnings = loadRuntime(output.client, nil, options)
+    local link = { server = server, player = player, services = services, states = {}, labels = {}, plain = {}, warnings = warnings, down = down, up = up }
+    client.State.On(function(a, b, c) link.states[#link.states + 1] = ("%d,%d,%d"):format(a, b, c) end)
+    client.Label.On(function(text) link.labels[#link.labels + 1] = text end)
+    client.Plain.On(function(value) link.plain[#link.plain + 1] = value end)
+    function link.answer()
+        for _, packet in up do serverRemotes.NetRay_RELIABLE.OnServerEvent.callback(player, table.unpack(packet, 1, packet.n)) end
+        table.clear(up)
+    end
+    function link.deliver(change)
+        server.StepReplication()
+        for _, packet in down do
+            local payload = if change then change(packet[1]) else packet[1]
+            if payload then clientRemotes.NetRay_RELIABLE.OnClientEvent.callback(payload) end
+        end
+        table.clear(down)
+        link.answer()
+    end
+    function link.wait(seconds) now += seconds end
+    return link
+end
+local function lose() return nil end
+local function truncate(payload)
+    local result = buffer.create(buffer.len(payload) - 1)
+    buffer.copy(result, 0, payload, 0, buffer.len(result))
+    return result
+end
+
+local function check(link, name)
+    table.clear(link.states); table.clear(link.labels)
+    -- Deltas against missed values may be skipped but must never produce values that were not sent.
+    for step = 1, 5 do
+        link.server.State.FireAll(step, 9, 3); link.server.Label.FireAll("two"); link.server.Plain.FireAll(step)
+        link.deliver()
+        link.wait(0.5)
+    end
+    for _, state in link.states do assert(state:find(",9,3", 1, true), name .. " led to wrong values: " .. state) end
+    for _, label in link.labels do assert(label == "two", name .. " led to an old label") end
+    assert(link.states[#link.states] == "5,9,3" and link.labels[#link.labels] == "two", name .. " was never recovered from")
+    assert(link.plain[#link.plain] == 5, name .. " blocked other events")
+    -- Recovered streams go back to sending only what changed.
+    link.server.State.FireAll(6, 9, 3); link.server.StepReplication()
+    assert(buffer.len(link.down[1][1]) == 7, name .. " left compression off")
+end
+
+-- Roblox drops events once its queue is full, until the client starts listening.
+local link = connect()
+local ready = table.clone(link.up)
+table.clear(link.up)
+link.server.State.FireAll(1, 2, 3); link.server.Label.FireAll("one"); link.deliver()
+for _ = 1, 3 do link.server.Label.FireAll("two"); link.server.State.FireAll(1, 9, 3); link.deliver(lose) end
+table.move(ready, 1, #ready, 1, link.up)
+link.answer()
+check(link, "packets lost before loading")
+assert(#link.states == 5 and #link.warnings == 0, "a loading client must not miss later values")
+
+-- The failing batch is cut short, including a compressed record that the server has already remembered.
+for _, count in { 1, 3 } do
+    link = connect()
+    link.answer()
+    link.server.State.FireAll(1, 2, 3); link.server.Label.FireAll("one"); link.deliver()
+    for _ = 1, count do
+        link.server.Plain.FireAll(1); link.server.Label.FireAll("two"); link.server.State.FireAll(1, 9, 3)
+        link.deliver(truncate)
+    end
+    check(link, "an undecodable packet")
+end
+-- A batch that stops early without an error has the same effect.
+link = connect()
+link.answer()
+link.server.State.FireAll(1, 2, 3); link.server.Label.FireAll("one"); link.deliver()
+link.server.Plain.FireAll(1); link.server.State.FireAll(1, 9, 3); link.server.Label.FireAll("two")
+link.deliver(function(payload) buffer.writeu8(payload, 0, 200); return payload end)
+check(link, "an unknown event")
+print("PASS compressed events recover after a missed packet")
+
+local oneWay = Compiler.compile("event State { From: Client, Call: SingleSync, Compression: Repeat, Data: u32 }")
+local _, _, sent = loadRuntime(oneWay.client)
+assert(#sent == 0, "clients that receive no compressed events must not ask for a history")

@@ -23,6 +23,7 @@ The binary format has changed. Regenerate Server, Client and Types together, and
 
 ### Fixed
 
+- Compressed server events could show wrong values after a client missed a packet, either because it failed to decode or because the client had not loaded yet. Clients now ask the server for full values.
 - CFrames with integer rotation, such as `cframe<f32, i16>`, rounded rotation to whole radians. They now keep it to about 0.006° for 16-bit types and 1.4° for 8-bit types. Ranges on integer rotations are compile errors.
 - `cframe<f32(0..100)>` applied the position range to rotation as well.
 - Messages combining a fixed array with a string, array, map or optional never arrived, and could overwrite the next queued message.

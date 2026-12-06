@@ -436,13 +436,14 @@ end)
     source = string.gsub(source, "PASS_LISTS", passLists)
     source = string.gsub(source, "PASS_ARGS", passArgs)
     source = string.gsub(source, "COMPRESSION_DECL", compressed and 'local TargetCompression = setmetatable({}, { __mode = "k" })' or "")
-    source = string.gsub(source, "COMPRESSION_STATE", compressed and "local nextState = __nr_cloneCompressionState(TargetCompression[player])" or "")
+    source = string.gsub(source, "COMPRESSION_STATE", compressed and [[-- Until the client says it is listening, packets can be lost, so every batch starts a new history.
+            local nextState = __nr_cloneCompressionState(TargetCompression[player])]] or "")
     source = string.gsub(source, "COMPRESSION_BODY", compressed and [[local widths = CompressionWidths[id]
                     if widths ~= nil then
                         body, nextState = __nr_compress(nextState, id, body, widths or nil, ID_BYTES)
                         bodyStart = 0
                     end]] or "")
-    source = string.gsub(source, "COMPRESSION_COMMIT", compressed and "TargetCompression[player] = nextState" or "")
+    source = string.gsub(source, "COMPRESSION_COMMIT", compressed and "if TargetCompression[player] then TargetCompression[player] = nextState end" or "")
     source = string.gsub(source, "COMPRESSION_REMOVE", compressed and "TargetCompression[player] = nil" or "")
     source = string.gsub(source, "BYTE_LIMIT", byteLimit)
     source = string.gsub(source, "ID_BYTES", tostring(messageIdWidth.bytes))
@@ -462,7 +463,8 @@ local function emitEventListener(
     remoteVar: string,
     maxPassArgs: number,
     messageIdWidth: WidthInfo,
-    validateLevel: Analyzer.ValidateLevel
+    validateLevel: Analyzer.ValidateLevel,
+    clientHistory: boolean -- Clients keep compression history between these batches.
 )
     local upper = string.upper(prefix)
     if isServer then
@@ -477,6 +479,9 @@ local function emitEventListener(
         else
             addLine(lines, 0, ("local function Receive%s(payload)"):format(prefix))
         end
+    end
+    if isServer and clientHistory then
+        addLine(lines, 1, "if payload == nil then TargetCompression[player] = __nr_cloneCompressionState(nil); return end")
     end
     if isServer then
         addLine(lines, 1, "if not Admit(player, typeof(payload) == \"buffer\" and len(payload) or 0, 0) then return end")
@@ -579,11 +584,18 @@ local function emitEventListener(
     addLine(lines, 3, "offset = nextOffset")
     addLine(lines, 2, "end")
     addLine(lines, 1, "end")
+    local recovers = clientHistory and not isServer
+    if recovers then addLine(lines, 1, "return true") end
     addLine(lines, 0, "end")
     addLine(lines, 0, ("%s.%s:Connect(function(...)"):format(remoteVar, isServer and "OnServerEvent" or "OnClientEvent"))
     addLine(lines, 1, ("local ok, failure = pcall(Receive%s, ...)"):format(prefix))
     addLine(lines, 1, "if not ok then ReportError(failure) end")
+    if recovers then
+        -- The rest of the batch was lost, so any remembered value may be out of date.
+        addLine(lines, 1, "if failure ~= true then ReceiveCompression = nil; RequestHistory() end")
+    end
     addLine(lines, 0, "end)")
+    if recovers then addLine(lines, 0, "RequestHistory()") end
     addLine(lines, 0, "")
 end
 
@@ -992,12 +1004,25 @@ local function generateRuntime(schema: Analyzer.AnalyzedSchema, isServer: boolea
     addLine(lines, 0, "local FUNCTION_DISPATCH = table.create(MAX_FUNCTION_ID)")
     addLine(lines, 0, "")
 
-    local hasCompression = false
-    for _, info in messages do if info.message.compression ~= nil then hasCompression = true end end
+    local hasCompression, clientHistory = false, false
+    for _, info in messages do
+        if info.message.compression ~= nil then
+            hasCompression = true
+            clientHistory = clientHistory or canReceiveEvent(info.message.from, false)
+        end
+    end
     if hasCompression then
         Compression.emit(lines)
         addLine(lines, 0, "local CompressionWidths = {}")
         if not isServer then addLine(lines, 0, "local ReceiveCompression = nil") end
+        if clientHistory and not isServer then
+            addLine(lines, 0, "local LastHistoryRequest = -math.huge")
+            addLine(lines, 0, "-- An empty call asks the server to start this client's compression history again with full values.")
+            addLine(lines, 0, "local function RequestHistory()")
+            addLine(lines, 1, "local now = os.clock()")
+            addLine(lines, 1, "if now - LastHistoryRequest >= 1 then LastHistoryRequest = now; Reliable:FireServer() end")
+            addLine(lines, 0, "end")
+        end
         for _, info in messages do
             if info.message.compression ~= nil then
                 local widths = {}
@@ -1597,6 +1622,11 @@ local function generateRuntime(schema: Analyzer.AnalyzedSchema, isServer: boolea
                     end
                     addLine(lines, 2, ("%s = %s(payload, payloadLength, offset + 1%s)"):format(join(decodeResultVars), decodeRequestName, decodeBudgetArg))
                     addLine(lines, 2, ("ReceiveCompression = __nr_commitFull(ReceiveCompression, %d, payload, offset + 1, nextOffset, mode == 3)"):format(message.id))
+                    if not isServer then
+                        addLine(lines, 1, ("elseif not (ReceiveCompression and ReceiveCompression.values[%d]) then"):format(message.id))
+                        addLine(lines, 2, "RequestHistory()")
+                        addLine(lines, 2, ("return __nr_skipDelta(payload, payloadLength, offset, CompressionWidths[%d] or nil)"):format(message.id))
+                    end
                     addLine(lines, 1, "else")
                     addLine(lines, 2, ("local body, incomingNext, nextState = __nr_decompress(ReceiveCompression, %d, payload, payloadLength, offset, CompressionWidths[%d] or nil)"):format(message.id, message.id))
                     if message.max ~= nil then
@@ -1956,7 +1986,8 @@ local function generateRuntime(schema: Analyzer.AnalyzedSchema, isServer: boolea
         "Reliable",
         schema.maxPassArgs.reliable,
         reliableMessageIdWidth,
-        validateLevel
+        validateLevel,
+        clientHistory
     )
     emitEventListener(
         lines,
@@ -1965,7 +1996,8 @@ local function generateRuntime(schema: Analyzer.AnalyzedSchema, isServer: boolea
         "Unreliable",
         schema.maxPassArgs.unreliable,
         unreliableMessageIdWidth,
-        validateLevel
+        validateLevel,
+        false
     )
     emitFunctionInvoke(lines, isServer, schema.maxPassArgs.Function, functionMessageIdWidth, validateLevel)
 

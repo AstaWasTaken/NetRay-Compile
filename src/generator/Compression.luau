@@ -5,7 +5,8 @@ local __nr_repeatMarker = buffer.create(1)
 buffer.writeu8(__nr_repeatMarker, 0, 1)
 
 local function __nr_cloneCompressionState(state)
-    return { values = state and table.clone(state.values) or {}, bytes = state and state.bytes or 0, count = state and state.count or 0, staged = true }
+    if not state then return { values = {}, bytes = 0, count = 0, staged = true, fresh = true } end
+    return { values = table.clone(state.values), bytes = state.bytes, count = state.count, staged = true, fresh = state.fresh }
 end
 
 local function __nr_copyBody(source, offset, length)
@@ -53,7 +54,8 @@ local function __nr_compress(state, id, body, widths, bodyOffset, bodyLength)
     if previous and buffer.len(previous) == length and __nr_equalBytes(previous, 0, body, bodyOffset, length) then
         return __nr_repeatMarker, state
     end
-    local reset = length <= MaxBatchBytes and ((state and state.bytes or 0) - (previous and buffer.len(previous) or 0) + length > MaxBatchBytes or (not previous and state and state.count >= 256))
+    -- The first record of a new history also clears whatever the receiver still holds.
+    local reset = length <= MaxBatchBytes and (state and state.fresh or (state and state.bytes or 0) - (previous and buffer.len(previous) or 0) + length > MaxBatchBytes or (not previous and state and state.count >= 256))
     local nextState = __nr_commitFull(state, id, body, bodyOffset, bodyOffset + length, reset)
     if widths and previous and buffer.len(previous) == length and not reset then
         local maskBytes = math.ceil(#widths / 8)
@@ -88,6 +90,19 @@ local function __nr_compress(state, id, body, widths, bodyOffset, bodyLength)
     buffer.writeu8(encoded, 0, reset and 3 or 0)
     buffer.copy(encoded, 1, body, bodyOffset, length)
     return encoded, nextState
+end
+
+local function __nr_skipDelta(payload, payloadLength, offset, widths)
+    local mode = buffer.readu8(payload, offset)
+    if mode == 1 then return offset + 1 end
+    assert(mode == 2 and widths, "Invalid compression mode")
+    local nextOffset = offset + 1 + math.ceil(#widths / 8)
+    assert(nextOffset <= payloadLength, "Truncated compression mask")
+    for index, width in widths do
+        if bit32.btest(buffer.readu8(payload, offset + 1 + (index - 1) // 8), bit32.lshift(1, (index - 1) % 8)) then nextOffset += width end
+    end
+    assert(nextOffset <= payloadLength, "Truncated compressed field")
+    return nextOffset
 end
 
 local function __nr_decompress(state, id, payload, payloadLength, offset, widths)

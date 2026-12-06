@@ -26,7 +26,7 @@ jobs:
         run: |
           rokit trust lune-org/lune rojo-rbx/rojo
           rokit install
-          for name in run audit protocol codec-improvements runtime-improvements schema-improvements serialization-fast-paths client-compression safe-fixes batching wire-sizes release-output; do
+          for name in run audit protocol codec-improvements runtime-improvements schema-improvements serialization-fast-paths client-compression safe-fixes batching wire-sizes compression-recovery release-output; do
             lune run "tests/$name.luau"
           done
 

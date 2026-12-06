@@ -57,7 +57,8 @@ Variable-sized types and other unsupported fixed layouts, including `vector`, ar
 ### Baselines and Cost
 
 - Client-to-server baselines reset for each flushed batch. A rejected batch cannot invalidate the next batch's baseline.
-- Server-to-client baselines persist per recipient. New recipients receive full data, and disconnected players' state is removed.
+- Server-to-client baselines persist per recipient once its Client module has loaded and announced itself. Until then each batch starts with full data. Disconnected players' state is removed.
+- If a client cannot decode a packet, it forgets its baselines and asks the server for full data, at most once per second. Compressed events that depend on a forgotten baseline are skipped until the full data arrives. Values lost with the failed packet are not resent.
 - A cache holds at most 256 event baselines and uses a reset record when needed. An enabled `MaxBatchBytes` also caps cached body bytes.
 - Compression rejects passthrough/instance references and recursive payload types.
 - Comparing and copying bodies costs CPU and memory. Data that changes frequently may save little or add a mode byte. Measure representative traffic before enabling compression.

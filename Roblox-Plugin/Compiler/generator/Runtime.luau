@@ -202,7 +202,6 @@ end]]
         for _, line in string.split(passBytesSource, "\n") do lines[#lines + 1] = line end
     end
     if maxPassArgs > 0 then
-        addLine(lines, 0, ("local %s_QUEUE_PASS_COUNT = table.create(DEFAULT_BATCH_CAPACITY, 0)"):format(upper))
         for passIndex = 1, maxPassArgs do
             addLine(lines, 0, ("local %s_QUEUE_PASS_%d = table.create(DEFAULT_BATCH_CAPACITY)"):format(upper, passIndex))
         end
@@ -310,12 +309,6 @@ local function FlushPREFIX()
     if maxPassArgs == 0 then
         addLine(lines, 1, ("%s:%s(payloadToSend)"):format(remoteVar, fireMethod))
     else
-        addLine(lines, 1, "local passCountList = table.create(messageCount, 0)")
-        addLine(lines, 1, "for index = 1, messageCount do")
-        addLine(lines, 2, ("passCountList[index] = %s_QUEUE_PASS_COUNT[index]"):format(upper))
-        addLine(lines, 2, ("%s_QUEUE_PASS_COUNT[index] = 0"):format(upper))
-        addLine(lines, 1, "end")
-
         local passValueLists: { string } = {}
         for passIndex = 1, maxPassArgs do
             local passListName = ("passList_%d"):format(passIndex)
@@ -330,7 +323,7 @@ local function FlushPREFIX()
             addLine(lines, 1, "end")
         end
 
-        local callArgs: { string } = { "payloadToSend", "passCountList" }
+        local callArgs: { string } = { "payloadToSend" }
         for passIndex = 1, #passValueLists do
             callArgs[#callArgs + 1] = passValueLists[passIndex]
         end
@@ -342,7 +335,7 @@ local function FlushPREFIX()
 end
 
 local function emitTargetQueue(lines: { string }, name: string, byteLimit: string, maxPassArgs: number, messageIdWidth: WidthInfo, compressed: boolean)
-    -- A record is { payload, id, passCount, pass1, ... }; FireList and FireExcept share one between recipients.
+    -- A record is { payload, id, pass1, ... }; FireList and FireExcept share one between recipients.
     local source = [=[
 local UPPER_TARGETS = {}
 local UPPER_TARGET_IDS = {}
@@ -425,22 +418,18 @@ Players.PlayerRemoving:Connect(function(player)
 end)
 ]=]
     local passLists, passArgs = "", ""
-    if maxPassArgs > 0 then
-        -- Field 3 is the pass count and the values follow it.
-        for field = 3, maxPassArgs + 3 do
-            passLists ..= string.gsub([[local listEndFIELD = last
+    for field = 3, maxPassArgs + 2 do
+        passLists ..= string.gsub([[local listEndFIELD = last
             while listEndFIELD >= first and queue[listEndFIELD][FIELD] == nil do listEndFIELD -= 1 end
             local listFIELD = table.create(listEndFIELD - first + 1)
             for slot = first, listEndFIELD do listFIELD[slot - first + 1] = queue[slot][FIELD] end
             ]], "FIELD", tostring(field))
-            passArgs ..= (", list%d"):format(field)
-        end
+        passArgs ..= (", list%d"):format(field)
     end
     local recordBytes = "len(queue[%1][1])"
     if compressed then recordBytes ..= " + (CompressionWidths[queue[%1][2]] ~= nil and 1 or 0)" end
     if name == "Unreliable" and maxPassArgs > 0 then
-        recordBytes ..= " + PassBytes(queue[%1][3])"
-        for passIndex = 1, maxPassArgs do recordBytes ..= (" + PassBytes(queue[%%1][%d])"):format(passIndex + 3) end
+        for field = 3, maxPassArgs + 2 do recordBytes ..= (" + PassBytes(queue[%%1][%d])"):format(field) end
     end
     source = string.gsub(source, "RECORD_BYTES%((.-)%)", recordBytes)
     source = string.gsub(source, "PASS_LISTS", passLists)
@@ -477,13 +466,13 @@ local function emitEventListener(
     local upper = string.upper(prefix)
     if isServer then
         if maxPassArgs > 0 then
-            addLine(lines, 0, ("local function Receive%s(player, payload, passCountList, ...)"):format(prefix))
+            addLine(lines, 0, ("local function Receive%s(player, payload, ...)"):format(prefix))
         else
             addLine(lines, 0, ("local function Receive%s(player, payload)"):format(prefix))
         end
     else
         if maxPassArgs > 0 then
-            addLine(lines, 0, ("local function Receive%s(payload, passCountList, ...)"):format(prefix))
+            addLine(lines, 0, ("local function Receive%s(payload, ...)"):format(prefix))
         else
             addLine(lines, 0, ("local function Receive%s(payload)"):format(prefix))
         end
@@ -556,13 +545,6 @@ local function emitEventListener(
     addLine(lines, 2, "for _segmentIndex = 1, segmentCount do")
     if maxPassArgs > 0 then
         addLine(lines, 3, "messageIndex += 1")
-        addLine(lines, 3, "local passCount = 0")
-        addLine(lines, 3, "if type(passCountList) == \"table\" then")
-        addLine(lines, 4, "local rawPassCount = passCountList[messageIndex]")
-        addLine(lines, 4, "if type(rawPassCount) == \"number\" then")
-        addLine(lines, 5, "passCount = rawPassCount")
-        addLine(lines, 4, "end")
-        addLine(lines, 3, "end")
         for passIndex = 1, maxPassArgs do
             addLine(lines, 3, ("local messagePass%d = nil"):format(passIndex))
             addLine(lines, 3, ("if type(passTable%d) == \"table\" then"):format(passIndex))
@@ -580,9 +562,6 @@ local function emitEventListener(
     callArgs[#callArgs + 1] = "offset"
     if isServer then
         callArgs[#callArgs + 1] = "decodeBudget"
-    end
-    if maxPassArgs > 0 then
-        callArgs[#callArgs + 1] = "passCount"
     end
     for passIndex = 1, maxPassArgs do
         callArgs[#callArgs + 1] = ("messagePass%d"):format(passIndex)
@@ -1313,8 +1292,8 @@ local function generateRuntime(schema: Analyzer.AnalyzedSchema, isServer: boolea
                 local batchReserve = hasCompression and not isServer and message.category == "reliable" and " + RELIABLE_QUEUE_SIZE + 1" or ""
                 local countsPassBytes = message.category == "unreliable" and categoryMaxPass > 0
                 if countsPassBytes then
-                    -- 9 bytes for this message's pass count, 1 for each empty slot.
-                    local passBytes = { tostring(9 + categoryMaxPass - #passthroughNames) }
+                    -- Each empty slot costs a byte.
+                    local passBytes = { tostring(categoryMaxPass - #passthroughNames) }
                     for _, passName in passthroughNames do passBytes[#passBytes + 1] = ("PassBytes(%s)"):format(passName) end
                     addLine(lines, 1, ("local __nr_passBytes = %s"):format(table.concat(passBytes, " + ")))
                     batchReserve = " + UNRELIABLE_PASS_BYTES + __nr_passBytes"
@@ -1384,7 +1363,6 @@ local function generateRuntime(schema: Analyzer.AnalyzedSchema, isServer: boolea
                 addLine(lines, 1, ("%s_IDS[%s_QUEUE_SIZE] = %s"):format(queueUpper, queueUpper, messageIdConst))
                 if categoryMaxPass > 0 then
                     addLine(lines, 1, ("local __nr_slot = %s_QUEUE_SIZE"):format(queueUpper))
-                    addLine(lines, 1, ("%s_QUEUE_PASS_COUNT[__nr_slot] = %d"):format(queueUpper, #info.passthroughParams))
                     for passIndex = 1, categoryMaxPass do
                         local passValueExpr = passIndex <= #passthroughNames and passthroughNames[passIndex] or "nil"
                         addLine(lines, 1, ("%s_QUEUE_PASS_%d[__nr_slot] = %s"):format(queueUpper, passIndex, passValueExpr))
@@ -1431,7 +1409,6 @@ local function generateRuntime(schema: Analyzer.AnalyzedSchema, isServer: boolea
                     end
                     local record = { "__nr_payload", messageIdConst }
                     if categoryMaxPass > 0 then
-                        record[#record + 1] = tostring(#info.passthroughParams)
                         table.move(passthroughNames, 1, #passthroughNames, #record + 1, record)
                     end
                     addLine(lines, 1, ("local __nr_record = { %s }"):format(join(record)))
@@ -1564,9 +1541,6 @@ local function generateRuntime(schema: Analyzer.AnalyzedSchema, isServer: boolea
                 if isServer then
                     signatureArgs[#signatureArgs + 1] = "decodeBudget"
                 end
-                if categoryMaxPass > 0 then
-                    signatureArgs[#signatureArgs + 1] = "passCount"
-                end
                 for passIndex = 1, categoryMaxPass do
                     signatureArgs[#signatureArgs + 1] = ("pass%d"):format(passIndex)
                 end
@@ -1587,7 +1561,7 @@ local function generateRuntime(schema: Analyzer.AnalyzedSchema, isServer: boolea
                     addLine(lines, 1, "budget.tokens -= 1")
                 end
                 if requestNeedsPassValidation then
-                    local passVarsForValidation: { string } = { "passCount" }
+                    local passVarsForValidation: { string } = { tostring(#info.passthroughParams) }
                     for passIndex = 1, #info.passthroughParams do
                         passVarsForValidation[#passVarsForValidation + 1] = ("pass%d"):format(passIndex)
                     end

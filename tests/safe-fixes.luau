@@ -63,7 +63,7 @@ event State { From: Server, Call: SingleSync, Compression: Fields, Data: (u32, u
     net.server.StepReplication()
     for index, message in net.serverSent do
         -- Batch two: the instance has not replicated to this client.
-        net.toClient(message[1], message[2], if index == 2 then {} else message[3])
+        net.toClient(message[1], if index == 2 then {} else message[2])
     end
     assert(refs == 0, "missing instance must not reach the handler")
     assert(table.concat(states, " ") == "1,1,1 1,99,1 5,99,1", table.concat(states, " "))

@@ -82,7 +82,7 @@ Polling queues should be drained regularly. Without an explicit `MaxPollingMessa
 
 IDs are assigned in declaration order, independently for reliable events, unreliable events and functions. Their width is selected as `u8` or `u16`.
 
-Regenerate and replace **Server, Client and Types together** using one schema and compiler version. Changing declaration order, field order, bounds, compression or other wire-affecting settings requires matching output on both ends. v0.2.0 includes changed bounded-length encodings, so do not combine its output with older generated modules. There is no version-negotiation handshake.
+Regenerate and replace **Server, Client and Types together** using one schema and compiler version. Changing declaration order, field order, bounds, compression or other wire-affecting settings requires matching output on both ends. The format can change between compiler versions, so do not combine output from different versions. There is no version-negotiation handshake.
 
 Keep already-running server/client pairs on their matching build; follow your game's normal deployment process for new builds.
 

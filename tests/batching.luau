@@ -80,7 +80,7 @@ do
 end
 print("PASS unreliable targeted batches split per player")
 
--- Costs measured through UnreliableRemoteEvent in Studio: 9 bytes per number, 1 per empty slot, 2 + length per string.
+-- Costs measured through UnreliableRemoteEvent in Studio: 1 byte per empty slot, 2 + length per string.
 do
     local server, sent, clients, deliver = start("event unreliable Plain(u16 value); event unreliable Ref(u16 value, passthrough any extra);", { a })
     local count = 0
@@ -94,10 +94,16 @@ do
     server.Ref.Fire(a, 2, {})
     server.StepReplication()
     for _, packet in sent do
-        local bytes = buffer.len(packet[1]) + 9 * #packet[2]
-        for _, value in packet[3] do if type(value) == "string" then bytes += #value + 2 end end
+        assert(packet.n == 2, "only the buffer and one value list belong on the wire")
+        local bytes, values, tables = buffer.len(packet[1]), 0, 0
+        for index = 1, #packet[2] do
+            local value = packet[2][index]
+            values += if value ~= nil then 1 else 0
+            tables += if type(value) == "table" then 1 else 0
+            bytes += if type(value) == "string" then #value + 2 else 1
+        end
         assert(bytes <= 950, "unreliable packet over Roblox's limit: " .. bytes)
-        for _, value in packet[3] do assert(type(value) ~= "table" or #packet[2] == 1, "a table must travel alone") end
+        assert(tables == 0 or values == 1, "a table must travel alone")
     end
     deliver()
     assert(count == 602, "lost unreliable messages")

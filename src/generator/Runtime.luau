@@ -440,7 +440,7 @@ end)
             local nextState = __nr_cloneCompressionState(TargetCompression[player])]] or "")
     source = string.gsub(source, "COMPRESSION_BODY", compressed and [[local widths = CompressionWidths[id]
                     if widths ~= nil then
-                        body, nextState = __nr_compress(nextState, id, body, widths or nil, ID_BYTES)
+                        body, nextState = __nr_compress(nextState, id, body, widths or nil, ID_BYTES, nil, queue[recordIndex].shared and queue[recordIndex])
                         bodyStart = 0
                     end]] or "")
     source = string.gsub(source, "COMPRESSION_COMMIT", compressed and "if TargetCompression[player] then TargetCompression[player] = nextState end" or "")
@@ -1464,6 +1464,7 @@ local function generateRuntime(schema: Analyzer.AnalyzedSchema, isServer: boolea
                 emitError(lines, 2, validateLevel, info.fullName .. " FireList requires {Player}", "ERR_TYPE")
                 addLine(lines, 1, "end")
                 emitRecord()
+                if message.compression ~= nil then addLine(lines, 1, "__nr_record.shared = true") end
                 addLine(lines, 1, "for __nr_index = 1, #players do")
                 addLine(lines, 2, "local __nr_target = players[__nr_index]")
                 addLine(lines, 2, "if typeof(__nr_target) ~= \"Instance\" or not __nr_target:IsA(\"Player\") then")
@@ -1480,6 +1481,7 @@ local function generateRuntime(schema: Analyzer.AnalyzedSchema, isServer: boolea
                 emitError(lines, 2, validateLevel, info.fullName .. " FireExcept requires Player", "ERR_TYPE")
                 addLine(lines, 1, "end")
                 emitRecord()
+                if message.compression ~= nil then addLine(lines, 1, "__nr_record.shared = true") end
                 addLine(lines, 1, "for _, __nr_target in Players:GetPlayers() do")
                 addLine(lines, 2, "if __nr_target ~= excludedPlayer then")
                 addLine(lines, 3, ("Queue%sTarget(__nr_target, __nr_record)"):format(queueName))

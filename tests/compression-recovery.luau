@@ -94,3 +94,63 @@ print("PASS compressed events recover after a missed packet")
 local oneWay = Compiler.compile("event State { From: Client, Call: SingleSync, Compression: Repeat, Data: u32 }")
 local _, _, sent = loadRuntime(oneWay.client)
 assert(#sent == 0, "clients that receive no compressed events must not ask for a history")
+
+-- Players who join at different times or hold different histories must each get exactly what was sent to them.
+for _, limit in { "", "option MaxBatchBytes = 60; option MaxUnreliableBytes = 60;" } do
+    local schema = Compiler.compile(limit .. [[
+event State { From: Server, Call: SingleSync, Compression: Fields, Data: (u32, u32, u32) }
+event Wide { From: Server, Call: SingleSync, Compression: Fields, Data: (u8, u8, u8, u8, u8, u8, u8, u8, u8, u8) }
+event Label { From: Server, Call: SingleSync, Compression: Repeat, Data: string<20> }
+]])
+    local players, isPlayer, now = {}, {}, 0
+    local options = { players = players, clock = function() return now end, typeof = function(value)
+        return if isPlayer[value] then "Instance" else type(value)
+    end }
+    local server, serverRemotes, down = loadRuntime(schema.server, nil, options)
+    math.randomseed(11)
+    local function join()
+        local player = { IsA = function(_, name) return name == "Player" end, expected = {}, received = {} }
+        local client, remotes, up, _, warnings = loadRuntime(schema.client, nil, options)
+        isPlayer[player], player.up, player.warnings = true, up, warnings
+        player.receive = remotes.NetRay_RELIABLE.OnClientEvent.callback
+        for _, name in { "State", "Wide", "Label" } do
+            client[name].On(function(...) table.insert(player.received, name .. table.concat({ ... }, ",")) end)
+        end
+        players[#players + 1] = player
+    end
+    local function expect(player, name, ...) table.insert(player.expected, name .. table.concat({ ... }, ",")) end
+    local function exchange()
+        server.StepReplication()
+        for _, packet in down do packet.target.receive(packet[1]) end
+        table.clear(down)
+        for _, player in players do
+            for _ = 1, #player.up do table.remove(player.up); serverRemotes.NetRay_RELIABLE.OnServerEvent.callback(player) end
+        end
+    end
+    join()
+    for step = 1, 600 do
+        if step % 60 == 0 and #players < 8 then join() end
+        for _ = 1, math.random(0, 4) do
+            local name = ({ "State", "Wide", "Label" })[math.random(3)]
+            local values = if name == "Label" then { ("x"):rep(math.random(0, 3)) } else {}
+            if name ~= "Label" then for index = 1, if name == "State" then 3 else 10 do values[index] = if math.random(6) == 1 then math.random(0, 2) else 1 end end
+            local target, way = players[math.random(#players)], math.random(4)
+            if way == 1 then server[name].Fire(target, table.unpack(values))
+            elseif way == 2 then server[name].FireExcept(target, table.unpack(values))
+            elseif way == 3 then server[name].FireList({ target, target }, table.unpack(values))
+            else server[name].FireAll(table.unpack(values)) end
+            for _, player in players do
+                if way == 4 or (way == 2) ~= (player == target) then
+                    expect(player, name, table.unpack(values))
+                    if way == 3 then expect(player, name, table.unpack(values)) end
+                end
+            end
+        end
+        exchange()
+    end
+    for index, player in players do
+        assert(#player.warnings == 0 and #player.expected > 0, "player " .. index .. " warned")
+        assert(table.concat(player.expected, ";") == table.concat(player.received, ";"), "player " .. index .. " received other values")
+    end
+end
+print("PASS shared compression keeps each player's values")

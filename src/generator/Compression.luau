@@ -47,16 +47,32 @@ local function __nr_equalBytes(a, aOffset, b, bOffset, length)
     return true
 end
 
-local function __nr_compress(state, id, body, widths, bodyOffset, bodyLength)
+-- Recipients of one record usually hold the same baseline buffer, so `shared` keeps the last result for the next one.
+local function __nr_compress(state, id, body, widths, bodyOffset, bodyLength, shared)
     bodyOffset = bodyOffset or 0
     local length = bodyLength or (buffer.len(body) - bodyOffset)
     local previous = state and state.values[id]
-    if previous and buffer.len(previous) == length and __nr_equalBytes(previous, 0, body, bodyOffset, length) then
+    local known = shared and shared.encoded and shared.previous == previous
+    if known and shared.encoded == __nr_repeatMarker then return __nr_repeatMarker, state end
+    if not known and previous and buffer.len(previous) == length and __nr_equalBytes(previous, 0, body, bodyOffset, length) then
+        if shared then shared.previous, shared.encoded = previous, __nr_repeatMarker end
         return __nr_repeatMarker, state
     end
     -- The first record of a new history also clears whatever the receiver still holds.
     local reset = length <= MaxBatchBytes and (state and state.fresh or (state and state.bytes or 0) - (previous and buffer.len(previous) or 0) + length > MaxBatchBytes or (not previous and state and state.count >= 256))
-    local nextState = __nr_commitFull(state, id, body, bodyOffset, bodyOffset + length, reset)
+    local nextState
+    if shared then
+        local baseline = shared.baseline
+        if not baseline then
+            baseline = __nr_copyBody(body, bodyOffset, length)
+            shared.baseline = baseline
+        end
+        nextState = __nr_commitFull(state, id, baseline, 0, length, reset, true)
+        if known and shared.reset == reset then return shared.encoded, nextState end
+        shared.previous, shared.reset = previous, reset
+    else
+        nextState = __nr_commitFull(state, id, body, bodyOffset, bodyOffset + length, reset)
+    end
     if widths and previous and buffer.len(previous) == length and not reset then
         local maskBytes = math.ceil(#widths / 8)
         local changed = {}
@@ -83,12 +99,14 @@ local function __nr_compress(state, id, body, widths, bodyOffset, bodyLength)
                 end
                 readOffset += width
             end
+            if shared then shared.encoded = encoded end
             return encoded, nextState
         end
     end
     local encoded = buffer.create(length + 1)
     buffer.writeu8(encoded, 0, reset and 3 or 0)
     buffer.copy(encoded, 1, body, bodyOffset, length)
+    if shared then shared.encoded = encoded end
     return encoded, nextState
 end
 

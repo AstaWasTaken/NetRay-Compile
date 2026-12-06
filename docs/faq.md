@@ -12,9 +12,9 @@ For file-level limits, `0` means disabled. Event-level `Rate`, `Burst`, and `Max
 
 ## Is delta compression automatic?
 
-No. Add `Compression: Repeat` or `Compression: Fields` to a reliable event to enable it. Omit `Compression` to disable it; `Compression: Off` is not a supported value.
+No. Add `Compression: Repeat`, `Compression: Fields` or `Compression: Keyed` to a reliable event to enable it. Omit `Compression` to disable it; `Compression: Off` is not a supported value.
 
-Repeat sends a marker for an identical serialized body. Fields can omit unchanged fixed-width arguments using a mask. Every event still reaches its handler when accepted; this does not suppress repeated callbacks.
+Repeat sends a marker for an identical serialized body. Fields can omit unchanged fixed-width arguments using a mask. Keyed does the same for each entity ID. Every event still reaches its handler when accepted; this does not suppress repeated callbacks.
 
 ## Can unreliable events use delta compression?
 

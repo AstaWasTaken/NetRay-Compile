@@ -38,7 +38,7 @@ An enabled batch limit splits a queue into several sends. A single oversized eve
 
 ## Optional Delta Compression
 
-Compression is off unless a reliable event declares `Compression: Repeat` or `Compression: Fields`. Both directions are supported. Unreliable events reject compression at compile time because a missing baseline would make later messages undecodable.
+Compression is off unless a reliable event declares `Compression: Repeat`, `Compression: Fields` or `Compression: Keyed`. Both directions are supported. Unreliable events reject compression at compile time because a missing baseline would make later messages undecodable.
 
 ### Repeat
 
@@ -48,18 +48,43 @@ The receiver reconstructs the body and delivers every event normally. This is no
 
 ### Fields
 
-`Fields` also detects identical bodies. For partial changes, it sends a mask plus changed top-level serialized arguments when that is smaller than a full body.
+`Fields` also detects identical bodies. For partial changes, it sends a mask plus changed values when that is smaller than a full body.
 
-The current fixed-width layout supports numeric primitives, booleans, fixed arrays of supported fixed-width elements, and named structs made from those types. A struct supplied as one argument is one mask section; its members do not receive separate mask bits. Use a tuple such as `Data: (u32, u32, u32)` for three independent sections.
+The fixed-width layout supports numeric primitives, booleans, `vector`, `cframe`, fixed arrays of numbers or booleans, and named structs made from those types. Each number, boolean, struct member, vector component and CFrame component is compared on its own. A fixed array is compared as a whole.
 
-Variable-sized types and other unsupported fixed layouts, including `vector`, are rejected for `Fields`. Use `Repeat` for vector arrays, strings and other supported variable-sized payloads.
+Variable-sized types are rejected for `Fields`. Use `Repeat` for vector arrays, strings and other supported variable-sized payloads.
+
+### Keyed
+
+`Fields` compares each message with the previous message of the same event. When one event updates many entities in turn, that previous message belongs to another entity and little matches. `Keyed` compares with the last message that had the same **first value** instead:
+
+```rust
+event Health {
+  From: Server,
+  Compression: Keyed,
+  Data: (u16, u8, u8),
+}
+```
+
+The first value, or the first member of a leading struct, must be an integer. It is sent with every message. The other values follow the same rules as `Fields`.
+
+`Keyed` helps when most values stay the same between updates of one entity. When every value changes each time, it adds a mode byte and CPU work without saving data. In a Studio test with 20 entities per frame and one player, measured after Roblox's compression:
+
+| Data | No compression | `Keyed` |
+| :-- | --: | --: |
+| Position and direction, 3 of 4 entities idle | 27.8 bytes per message | 11.5 |
+| Slowly changing stats | 10.3 | 7.0 |
+| Position and direction, all moving | 27.9 | 27.3 |
+| Four changing `i16` values | 13.3 | 14.1 |
+
+Server time rose from about 19 to 50–60 µs per frame. It also grows with the number of players, because `FireAll` on a compressed event builds a packet for each player.
 
 ### Baselines and Cost
 
 - Client-to-server baselines reset for each flushed batch. A rejected batch cannot invalidate the next batch's baseline.
 - Server-to-client baselines persist per recipient once its Client module has loaded and announced itself. Until then each batch starts with full data. Disconnected players' state is removed.
 - If a client cannot decode a packet, it forgets its baselines and asks the server for full data, at most once per second. Compressed events that depend on a forgotten baseline are skipped until the full data arrives. Values lost with the failed packet are not resent.
-- A cache holds at most 256 event baselines and uses a reset record when needed. An enabled `MaxBatchBytes` also caps cached body bytes.
+- A cache holds at most 4,096 baselines: one per event, or one per key for `Keyed`. When it is full, it is cleared and full values are sent again, so `Keyed` saves little if more keys than that are in use. An enabled `MaxBatchBytes` also caps cached body bytes.
 - Compression rejects passthrough/instance references and recursive payload types.
 - Comparing and copying bodies costs CPU and memory. Data that changes frequently may save little or add a mode byte. Measure representative traffic before enabling compression.
 

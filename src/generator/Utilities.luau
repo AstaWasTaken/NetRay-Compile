@@ -821,6 +821,27 @@ local function computeFixedByteSize(
     return nil
 end
 
+-- Appends the byte width of each part that field compression compares on its own.
+local function collectSectionWidths(typeDef: Ast.Type, structByName: { [string]: Ast.Struct }, widths: { number })
+    local kind = normalizeTypeKind(typeDef.kind)
+    local structDecl = structByName[kind]
+    if structDecl ~= nil then
+        for _, field in structDecl.fields do
+            collectSectionWidths(field.type, structByName, widths)
+        end
+    elseif kind == "vector" or kind == "cframe" then
+        local position = if typeDef.value ~= nil then normalizeTypeKind(typeDef.value.kind) else "f32"
+        local rotation = if typeDef.key ~= nil then normalizeTypeKind(typeDef.key.kind) else position
+        for _, component in if kind == "cframe" then { position, rotation } else { position } do
+            for _ = 1, 3 do widths[#widths + 1] = PRIMITIVE_BYTES[component] end
+        end
+    else
+        local width = computeFixedByteSize(typeDef, structByName, {})
+        if width == nil then error("Field compression requires fixed serialized fields") end
+        widths[#widths + 1] = width
+    end
+end
+
 local function fixedTypeHasUnpackedBoolTag(
     typeDef: Ast.Type,
     structByName: { [string]: Ast.Struct },
@@ -1035,6 +1056,7 @@ return {
     getCollectionHint = getCollectionHint,
     fixedBytesForType = fixedBytesForType,
     computeFixedByteSize = computeFixedByteSize,
+    collectSectionWidths = collectSectionWidths,
     canSingleAdvanceSkipForFixedType = canSingleAdvanceSkipForFixedType,
     offsetExpr = offsetExpr,
     paramsHaveVariableLength = paramsHaveVariableLength,

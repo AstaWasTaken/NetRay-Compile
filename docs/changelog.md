@@ -8,8 +8,13 @@ title: Changelog
 
 The binary format has changed. Regenerate Server, Client and Types together, and do not mix them with modules from older versions. Schemas do not need changes.
 
+### Added
+
+- `Compression: Keyed` compares each message with the last one that had the same first value, such as a player or entity ID. It suits events that update many entities where most values stay the same. See [Keyed](/runtime-model#keyed).
+
 ### Changed
 
+- `Compression: Fields` accepts `vector` and `cframe`, and compares each vector component and struct member separately.
 - Integers with a declared range use the smallest type that holds it: `u32(0..100)` is sent as 1 byte instead of 4. With `Validate = Off`, a value outside its range can now arrive as a different number.
 - Booleans and `optional` tags in one message share bytes instead of using one each. The [type system notes](/type-system#declared-ranges) list where this applies.
 - Compressed `FireAll`, `FireList` and `FireExcept` reuse the compressed result between players with the same history, which lowers server CPU.

@@ -46,7 +46,7 @@ event Message {
 - Server APIs include `Fire(player, ...)`, `FireAll`, `FireList`, and `FireExcept`.
 - Functions use request/response `Call` and `On` APIs.
 - Boolean collections and sets are packed into bits.
-- Reliable events can opt into repeat or field-mask compression.
+- Reliable events can opt into repeat, field-mask or per-entity compression.
 - Batch, receive, decode-work, polling, and per-event limits are optional.
 
 **Defaults remain unchanged:** validation and type branding are off, top-level struct callbacks use `DecodeStruct = Locals`, and new limits and compression stay disabled unless configured.

@@ -16,7 +16,7 @@ local function connect()
     end }
     local server, serverRemotes, down, services = loadRuntime(output.server, nil, options)
     local client, clientRemotes, up, _, warnings = loadRuntime(output.client, nil, options)
-    local link = { server = server, player = player, services = services, states = {}, labels = {}, plain = {}, warnings = warnings, down = down, up = up }
+    local link = { server = server, player = player, services = services, states = {}, labels = {}, plain = {}, warnings = warnings, down = down, up = up, remote = serverRemotes.NetRay_RELIABLE }
     client.State.On(function(a, b, c) link.states[#link.states + 1] = ("%d,%d,%d"):format(a, b, c) end)
     client.Label.On(function(text) link.labels[#link.labels + 1] = text end)
     client.Plain.On(function(value) link.plain[#link.plain + 1] = value end)
@@ -89,11 +89,28 @@ link.server.State.FireAll(1, 2, 3); link.server.Label.FireAll("one"); link.deliv
 link.server.Plain.FireAll(1); link.server.State.FireAll(1, 9, 3); link.server.Label.FireAll("two")
 link.deliver(function(payload) buffer.writeu8(payload, 0, 200); return payload end)
 check(link, "an unknown event")
+-- A send that throws never reaches the client, so the server must forget what it held.
+link = connect()
+link.answer()
+link.server.State.FireAll(1, 2, 3); link.server.Label.FireAll("one"); link.deliver()
+local send = link.remote.FireClient
+link.remote.FireClient = function() error("send failed") end
+link.server.State.FireAll(1, 9, 3); link.server.Label.FireAll("two"); link.deliver()
+link.remote.FireClient = send
+check(link, "a failed send")
+assert(#link.states == 5, "a failed send must not cost later values")
 print("PASS compressed events recover after a missed packet")
 
 local oneWay = Compiler.compile("event State { From: Client, Call: SingleSync, Compression: Repeat, Data: u32 }")
 local _, _, sent = loadRuntime(oneWay.client)
 assert(#sent == 0, "clients that receive no compressed events must not ask for a history")
+
+local NAMES = { "State", "Wide", "Label", "Keyed", "Moved" }
+local function describe(name, ...)
+    local values = { ... }
+    for index, value in values do values[index] = if type(value) == "table" then value.id .. "," .. value.health else tostring(value) end
+    return name .. table.concat(values, ",")
+end
 
 -- Players who join at different times or hold different histories must each get exactly what was sent to them.
 for _, limit in { "", "option MaxBatchBytes = 60; option MaxUnreliableBytes = 60;" } do
@@ -101,6 +118,9 @@ for _, limit in { "", "option MaxBatchBytes = 60; option MaxUnreliableBytes = 60
 event State { From: Server, Call: SingleSync, Compression: Fields, Data: (u32, u32, u32) }
 event Wide { From: Server, Call: SingleSync, Compression: Fields, Data: (u8, u8, u8, u8, u8, u8, u8, u8, u8, u8) }
 event Label { From: Server, Call: SingleSync, Compression: Repeat, Data: string<20> }
+struct Entity { id: u16, health: u8 }
+event Keyed { From: Server, Call: SingleSync, Compression: Keyed, Data: (u8, u16, u8) }
+event Moved { From: Server, Call: SingleSync, Compression: Keyed, Data: (Entity, i32(0..200), bool) }
 ]])
     local players, isPlayer, now = {}, {}, 0
     local options = { players = players, clock = function() return now end, typeof = function(value)
@@ -113,12 +133,12 @@ event Label { From: Server, Call: SingleSync, Compression: Repeat, Data: string<
         local client, remotes, up, _, warnings = loadRuntime(schema.client, nil, options)
         isPlayer[player], player.up, player.warnings = true, up, warnings
         player.receive = remotes.NetRay_RELIABLE.OnClientEvent.callback
-        for _, name in { "State", "Wide", "Label" } do
-            client[name].On(function(...) table.insert(player.received, name .. table.concat({ ... }, ",")) end)
+        for _, name in NAMES do
+            client[name].On(function(...) table.insert(player.received, describe(name, ...)) end)
         end
         players[#players + 1] = player
     end
-    local function expect(player, name, ...) table.insert(player.expected, name .. table.concat({ ... }, ",")) end
+    local function expect(player, name, ...) table.insert(player.expected, describe(name, ...)) end
     local function exchange()
         server.StepReplication()
         for _, packet in down do packet.target.receive(packet[1]) end
@@ -131,9 +151,11 @@ event Label { From: Server, Call: SingleSync, Compression: Repeat, Data: string<
     for step = 1, 600 do
         if step % 60 == 0 and #players < 8 then join() end
         for _ = 1, math.random(0, 4) do
-            local name = ({ "State", "Wide", "Label" })[math.random(3)]
+            local name = NAMES[math.random(#NAMES)]
             local values = if name == "Label" then { ("x"):rep(math.random(0, 3)) } else {}
-            if name ~= "Label" then for index = 1, if name == "State" then 3 else 10 do values[index] = if math.random(6) == 1 then math.random(0, 2) else 1 end end
+            if name == "Keyed" then values = { math.random(0, 9), math.random(0, 1), math.random(0, 1) }
+            elseif name == "Moved" then values = { { id = math.random(250, 260), health = math.random(0, 1) }, math.random(0, 1), math.random(2) == 1 }
+            elseif name ~= "Label" then for index = 1, if name == "State" then 3 else 10 do values[index] = if math.random(6) == 1 then math.random(0, 2) else 1 end end
             local target, way = players[math.random(#players)], math.random(4)
             if way == 1 then server[name].Fire(target, table.unpack(values))
             elseif way == 2 then server[name].FireExcept(target, table.unpack(values))

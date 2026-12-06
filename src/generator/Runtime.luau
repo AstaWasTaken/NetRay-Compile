@@ -251,7 +251,7 @@ local function FlushPREFIX()
     end]]
     flushSource = string.gsub(flushSource, "PREPARE_COMPRESSION", compressOutgoing and [[local compressedBodies = {}
     -- Each client batch starts a new history so rejected batches cannot desynchronize later ones.
-    local nextState = __nr_cloneCompressionState(nil)
+    local nextState = __nr_newHistory()
     local sourceOffset, compressedSize = 0, UPPER_CURSOR
     for index = 1, UPPER_QUEUE_SIZE do
         local id = UPPER_IDS[index]
@@ -398,6 +398,7 @@ local function FlushNAMETargets()
             if ok then
                 COMPRESSION_COMMIT
             else
+                COMPRESSION_ABORT
                 UPPER_DROPPED += last - first + 1
                 ReportError(failure)
             end
@@ -437,13 +438,14 @@ end)
     source = string.gsub(source, "PASS_ARGS", passArgs)
     source = string.gsub(source, "COMPRESSION_DECL", compressed and 'local TargetCompression = setmetatable({}, { __mode = "k" })' or "")
     source = string.gsub(source, "COMPRESSION_STATE", compressed and [[-- Until the client says it is listening, packets can be lost, so every batch starts a new history.
-            local nextState = __nr_cloneCompressionState(TargetCompression[player])]] or "")
+            local nextState = TargetCompression[player] or __nr_newHistory()]] or "")
     source = string.gsub(source, "COMPRESSION_BODY", compressed and [[local widths = CompressionWidths[id]
                     if widths ~= nil then
                         body, nextState = __nr_compress(nextState, id, body, widths or nil, ID_BYTES, nil, queue[recordIndex].shared and queue[recordIndex])
                         bodyStart = 0
                     end]] or "")
     source = string.gsub(source, "COMPRESSION_COMMIT", compressed and "if TargetCompression[player] then TargetCompression[player] = nextState end" or "")
+    source = string.gsub(source, "COMPRESSION_ABORT", compressed and "if TargetCompression[player] then TargetCompression[player] = __nr_newHistory() end" or "")
     source = string.gsub(source, "COMPRESSION_REMOVE", compressed and "TargetCompression[player] = nil" or "")
     source = string.gsub(source, "BYTE_LIMIT", byteLimit)
     source = string.gsub(source, "ID_BYTES", tostring(messageIdWidth.bytes))
@@ -481,7 +483,7 @@ local function emitEventListener(
         end
     end
     if isServer and clientHistory then
-        addLine(lines, 1, "if payload == nil then TargetCompression[player] = __nr_cloneCompressionState(nil); return end")
+        addLine(lines, 1, "if payload == nil then TargetCompression[player] = __nr_newHistory(); return end")
     end
     if isServer then
         addLine(lines, 1, "if not Admit(player, typeof(payload) == \"buffer\" and len(payload) or 0, 0) then return end")
@@ -1030,15 +1032,23 @@ local function generateRuntime(schema: Analyzer.AnalyzedSchema, isServer: boolea
         end
         for _, info in messages do
             if info.message.compression ~= nil then
-                local widths = {}
-                if info.message.compression == "Fields" then
+                local widths: { any } = {}
+                if info.message.compression ~= "Repeat" then
                     for _, param in info.serializedParams do
-                        local width = Utilities.computeFixedByteSize(param.type, schema.structByName, {})
-                        if width == nil then error("Field compression requires fixed serialized fields") end
-                        widths[#widths + 1] = tostring(width)
+                        Utilities.collectSectionWidths(param.type, schema.structByName, widths)
                     end
                 end
-                addLine(lines, 0, ("CompressionWidths[%d] = %s"):format(info.message.id, info.message.compression == "Fields" and ("{" .. table.concat(widths, ", ") .. "}") or "false"))
+                if info.message.compression == "Keyed" then
+                    local first = info.serializedParams[1]
+                    while first ~= nil and schema.structByName[first.type.kind] do
+                        first = schema.structByName[first.type.kind].fields[1]
+                    end
+                    if first == nil or Types.INTEGER_RANGES[Utilities.normalizeTypeKind(first.type.kind)] == nil then
+                        error(("%s: Keyed compression needs an integer as the first value"):format(info.fullName))
+                    end
+                    widths[1] = ("key = %d"):format(widths[1])
+                end
+                addLine(lines, 0, ("CompressionWidths[%d] = %s"):format(info.message.id, info.message.compression ~= "Repeat" and ("{" .. table.concat(widths, ", ") .. "}") or "false"))
             end
         end
     end
@@ -1100,7 +1110,7 @@ local function generateRuntime(schema: Analyzer.AnalyzedSchema, isServer: boolea
         local requestDecodePlans = buildDecodedParamPlans(info.serializedParams, schema.structByName, decodeStructMode)
         local requestDecodedVars = collectDecodedLeafNames(requestDecodePlans)
         local wireParams, wireStructs, wireFlags = info.serializedParams, schema.structByName, {}
-        if message.compression ~= "Fields" then -- Fields compares each parameter's own bytes.
+        if message.compression == nil or message.compression == "Repeat" then -- The others compare each value's own bytes.
             wireParams, wireStructs, wireFlags = Utilities.packFlags(info.serializedParams, schema.structByName)
         end
 
@@ -1628,21 +1638,18 @@ local function generateRuntime(schema: Analyzer.AnalyzedSchema, isServer: boolea
                         addLine(lines, 2, ("if bodyEnd - offset - 1 > %d then error(ERR_BOUNDS) end"):format(message.max))
                     end
                     addLine(lines, 2, ("%s = %s(payload, payloadLength, offset + 1%s)"):format(join(decodeResultVars), decodeRequestName, decodeBudgetArg))
-                    addLine(lines, 2, ("ReceiveCompression = __nr_commitFull(ReceiveCompression, %d, payload, offset + 1, nextOffset, mode == 3)"):format(message.id))
-                    if not isServer then
-                        addLine(lines, 1, ("elseif not (ReceiveCompression and ReceiveCompression.values[%d]) then"):format(message.id))
-                        addLine(lines, 2, "RequestHistory()")
-                        addLine(lines, 2, ("return __nr_skipDelta(payload, payloadLength, offset, CompressionWidths[%d] or nil)"):format(message.id))
-                    end
+                    addLine(lines, 2, ("ReceiveCompression = __nr_commitFull(ReceiveCompression, %s, payload, offset + 1, nextOffset, mode == 3)"):format(
+                        if message.compression == "Keyed" then ("__nr_baselineId(%d, payload, offset + 1, CompressionWidths[%d].key)"):format(message.id, message.id) else tostring(message.id)
+                    ))
                     addLine(lines, 1, "else")
-                    addLine(lines, 2, ("local body, incomingNext, nextState = __nr_decompress(ReceiveCompression, %d, payload, payloadLength, offset, CompressionWidths[%d] or nil)"):format(message.id, message.id))
+                    addLine(lines, 2, ("local body, incomingNext = __nr_decompress(ReceiveCompression, %d, payload, payloadLength, offset, CompressionWidths[%d] or nil)"):format(message.id, message.id))
+                    addLine(lines, 2, if isServer then 'if body == nil then error("Missing compression baseline") end' else "if body == nil then RequestHistory(); return incomingNext end")
                     if message.max ~= nil then
                         addLine(lines, 2, ("if len(body) > %d then error(ERR_BOUNDS) end"):format(message.max))
                     end
                     addLine(lines, 2, ("%s = %s(body, len(body), 0%s)"):format(join(decodeResultVars), decodeRequestName, decodeBudgetArg))
                     addLine(lines, 2, "if nextOffset ~= len(body) then error(ERR_BOUNDS) end")
                     addLine(lines, 2, "nextOffset = incomingNext")
-                    addLine(lines, 2, "ReceiveCompression = nextState")
                     addLine(lines, 1, "end")
                     if isServer then addLine(lines, 1, "decodeBudget.compression = ReceiveCompression") end
                 else

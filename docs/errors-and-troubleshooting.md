@@ -28,6 +28,7 @@
 - `Event compression requires a reliable event`
 - `Event compression does not support passthrough or instance references`
 - `Field compression requires fixed serialized fields`
+- `Keyed compression needs an integer as the first value`
 - `Event rate is only supported for client-originated events`
 - `Event burst requires rate`
 - Numeric limit values must be zero (disabled file-level limit) or valid positive values. See [options](/options).
@@ -71,7 +72,7 @@ Check the byte size of one full event, batch size and burst capacities. A token 
 
 A missing baseline, truncated mask or invalid mode indicates malformed traffic or mismatched generated code. Regenerate both sides from the same schema. Do not manually reconnect only one generated receiver to an already-active compressed stream without also resetting its sender.
 
-Use `Repeat` for variable-length data. `Fields` supports only layouts whose fixed size the compiler can determine, and treats each top-level argument as one section.
+Use `Repeat` for variable-length data. `Fields` and `Keyed` support only layouts whose fixed size the compiler can determine.
 
 ## Errors After Updating
 

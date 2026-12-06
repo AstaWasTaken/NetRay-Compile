@@ -147,7 +147,7 @@ event Position {
 | `Type` | `Reliable`, `Unreliable` | `Reliable` | Delivery channel. |
 | `Call` | `SingleSync`, `ManySync`, `SingleAsync`, `ManyAsync`, `Polling` | `ManySync` | Receive-side handler model. |
 | `Data` | Type or Tuple | - | Event payload. |
-| `Compression` | `Repeat`, `Fields` | Omitted (off) | Delta compression for reliable events only. |
+| `Compression` | `Repeat`, `Fields`, `Keyed` | Omitted (off) | Delta compression for reliable events only. |
 | `Rate` | Positive number | Omitted (unlimited) | Accepted events per second, per player on the server. |
 | `Burst` | Positive integer | `ceil(Rate)` when Rate is set | Token capacity; requires Rate. |
 | `Max` | Positive integer | Omitted (unlimited) | Maximum serialized event body bytes before delta compression, excluding event ID and mode/header bytes. |
@@ -177,7 +177,7 @@ event ChatInput {
 }
 ```
 
-Compression does not accept passthrough or instance references, including nested references. `Fields` requires supported fixed-width top-level arguments. See [runtime compression](/runtime-model#optional-delta-compression) for layout restrictions, baseline lifetime and CPU costs. `Compression: Off` is not valid; omit the property to turn it off.
+Compression does not accept passthrough or instance references, including nested references. `Fields` and `Keyed` require fixed-width values, and `Keyed` needs an integer first. See [runtime compression](/runtime-model#optional-delta-compression) for layout restrictions, baseline lifetime and CPU costs. `Compression: Off` is not valid; omit the property to turn it off.
 
 ### Legacy Syntax
 

@@ -97,6 +97,8 @@ event reliable Nested(Outer first, array<Inner, 4> list, Inner last, optional In
 event reliable Frame(cframe pose, bool a, bool b);
 event Compressed { From: Both, Call: ManySync, Compression: Repeat, Data: (u8, bool, bool) }
 event Fields { From: Both, Call: ManySync, Compression: Fields, Data: (u8, bool, bool) }
+event KeyedFrame { From: Both, Call: ManySync, Compression: Keyed, Data: (u8, cframe<f32, i16>, u8[3]) }
+event KeyedVector { From: Both, Call: ManySync, Compression: Keyed, Data: (i16(-100..100), vector<i16>, bool) }
 event Limited { From: Client, Call: ManySync, Rate: 1, Burst: 1, Data: (bool, optional u8, Inner) }
 event LimitedFixed { From: Client, Call: ManySync, Rate: 1, Burst: 1, Data: (u8, bool, bool) }
 function Ask(bool a, optional u16 b, bool c) -> (bool x, optional string<9> y, bool z);
@@ -108,12 +110,12 @@ for _, level in { "Off", "Basic", "Full" } do
         local player = { IsA = function(_, name) return name == "Player" end }
         local options = { players = { player }, typeof = function(value)
             if value == player then return "Instance" end
-            return if type(value) == "userdata" then "CFrame" else type(value)
+            return typeof(value)
         end }
         local client, clientRemotes, up, _, clientWarnings = loadRuntime(output.client, nil, options)
         local server, serverRemotes, down, _, serverWarnings = loadRuntime(output.server, nil, options)
         local received = {}
-        local events = { "Plain", "OnlyBools", "One", "Nine", "Nested", "Frame", "Compressed", "Fields" }
+        local events = { "Plain", "OnlyBools", "One", "Nine", "Nested", "Frame", "Compressed", "Fields", "KeyedFrame", "KeyedVector" }
         for _, name in events do
             server[name].On(function(_, ...) received[#received + 1] = table.pack(...) end)
             client[name].On(function(...) received[#received + 1] = table.pack(...) end)
@@ -154,6 +156,12 @@ for _, level in { "Off", "Basic", "Full" } do
         end
         local pose = roblox.CFrame.new(1, 2, 3)
         assert(check("Frame", { pose, false, true }, pose, false, true) == 25, "flags beside a cframe")
+        for step = 1, 12 do
+            local moved = roblox.CFrame.new(step // 3, 2, step // 2)
+            check("KeyedFrame", { step % 2, moved, { 1, step // 4, 3 } }, step % 2, moved, { 1, step // 4, 3 })
+            local point = roblox.Vector3.new(step // 3, -2, step // 2)
+            check("KeyedVector", { step % 3 - 1, point, step % 4 == 1 }, step % 3 - 1, point, step % 4 == 1)
+        end
         for bits = 0, 31 do
             local function bit(index) return bits // 2 ^ index % 2 == 1 end
             local first = { live = bit(0), inner = inner(bit(1), if bit(2) then 0 else nil, 1), other = inner(bit(3), if bit(4) then 7 else nil, 2), name = if bit(0) then "" else nil }

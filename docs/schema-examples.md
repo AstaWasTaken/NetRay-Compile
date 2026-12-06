@@ -162,7 +162,20 @@ event State {
 }
 ```
 
-Each tuple argument is a separate mask section. Fixed-width named structs can be sections too, but their members are not split into independent mask bits.
+Each value is compared separately, including struct members and vector components.
+
+## Per-Entity Compression (Opt-In)
+
+```rust
+event EntityMoved {
+  From: Server,
+  Type: Reliable,
+  Compression: Keyed,
+  Data: (u16, vector, u8),
+}
+```
+
+Each message is compared with the last one that had the same first value, here the entity's ID. See [Keyed](/runtime-model#keyed) for when it helps.
 
 ## Vectors
 

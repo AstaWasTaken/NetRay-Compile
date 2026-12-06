@@ -705,10 +705,10 @@ local function parse(tokens: { Token }): Ast.Schema
                 callMode = normalizeEventCall(expectIdentifierLike())
             elseif key == "compression" then
                 local mode = string.lower(expectIdentifierLike())
-                if mode ~= "repeat" and mode ~= "fields" then
-                    error("Event compression must be Repeat or Fields")
+                compression = ({ ["repeat"] = "Repeat", fields = "Fields", keyed = "Keyed" })[mode]
+                if compression == nil then
+                    error("Event compression must be Repeat, Fields or Keyed")
                 end
-                compression = mode == "repeat" and "Repeat" or "Fields"
             elseif key == "data" then
                 params = parseDataParams("data", "v")
             elseif key == "rate" or key == "burst" or key == "max" then

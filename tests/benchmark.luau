@@ -33,7 +33,7 @@ local control
 local environment = setmetatable({
 	game = { GetService = function(_, name)
 		if name == "Players" then return players elseif name == "ReplicatedStorage" then return storage end
-		return { IsStudio = function() return true end, Heartbeat = { Wait = function() end } }
+		return { DataSendKbps = 1, IsStudio = function() return true end, Heartbeat = { Wait = function() end } }
 	end },
 	require = function() return net end,
 	Instance = { new = function() control = {}; return control end },

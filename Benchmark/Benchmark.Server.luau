@@ -2,6 +2,7 @@ local RunService = game:GetService("RunService")
 assert(RunService:IsStudio(), "NetRay benchmark must only run in Studio")
 
 local Players = game:GetService("Players")
+local Stats = game:GetService("Stats")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local Net = require(ReplicatedStorage:WaitForChild("Shared"):WaitForChild("NetRay"):WaitForChild("Server"))
 local reliable = ReplicatedStorage:WaitForChild("NetRay_RELIABLE")
@@ -51,8 +52,11 @@ control.OnServerInvoke = function(player, action, eventName, steps, perStep, pat
 	local started = os.clock()
 	local ok, result = pcall(function()
 		local sent, enqueueSeconds, flushSeconds = 0, 0, 0
-		for _ = 1, steps do
+		-- Roblox smooths DataSendKbps, so only the second half is measured.
+		local half, halfStarted, rateSum = steps // 2, started, 0
+		for step = 1, steps do
 			RunService.Heartbeat:Wait()
+			if step == half then halfStarted = os.clock() elseif step > half then rateSum += Stats.DataSendKbps end
 			if player.Parent ~= Players then break end
 			local enqueueStart = os.clock()
 			for _ = 1, perStep do
@@ -68,7 +72,11 @@ control.OnServerInvoke = function(player, action, eventName, steps, perStep, pat
 			Net.StepReplication()
 			flushSeconds += os.clock() - flushStart
 		end
-		return { sent = sent, enqueueSeconds = enqueueSeconds, flushSeconds = flushSeconds, elapsed = os.clock() - started }
+		local measured = steps - half
+		return {
+			sent = sent, enqueueSeconds = enqueueSeconds, flushSeconds = flushSeconds, elapsed = os.clock() - started,
+			networkBytesPerMessage = rateSum / measured * 1000 * (os.clock() - halfStarted) / (measured * perStep),
+		}
 	end)
 	downstreamBusy[player] = nil
 	if not ok then error(result) end

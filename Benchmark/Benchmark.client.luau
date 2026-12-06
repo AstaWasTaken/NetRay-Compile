@@ -2,6 +2,7 @@
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 local HttpService = game:GetService("HttpService")
+local Stats = game:GetService("Stats")
 assert(RunService:IsStudio(), "Run this benchmark in Studio only")
 
 local Net = require(ReplicatedStorage:WaitForChild("Shared"):WaitForChild("NetRay"):WaitForChild("Client"))
@@ -58,17 +59,18 @@ for _, eventName in { "RawState", "RepeatState", "FieldState" } do
 end
 
 local results = {}
-local function report(label, attempted, received, invalid, wireBytes, packets, enqueue, flush, elapsed, frameP95, memoryDelta)
+local function report(label, attempted, received, invalid, wireBytes, packets, enqueue, flush, elapsed, frameP95, memoryDelta, networkBytesPerMessage)
     local passed = received == attempted and invalid == 0
     local row = {
         label = label, passed = passed, attempted = attempted, received = received, invalid = invalid,
         rawBytes = wireBytes, packets = packets, enqueueSeconds = enqueue, flushSeconds = flush,
         elapsed = elapsed, clientFrameP95Ms = frameP95, clientLuaMemoryDeltaKB = memoryDelta,
+        networkBytesPerMessage = networkBytesPerMessage,
     }
     results[#results + 1] = row
-    print(("[%s] %s | received %d/%d, invalid %d | %.0f delivered/s | raw %.2f B/message, %d packets | enqueue %.2f us/message, flush %.2f ms total | client frame p95 %.2f ms | client Lua delta %+.1f KB")
+    print(("[%s] %s | received %d/%d, invalid %d | %.0f delivered/s | raw %.2f B/message, %d packets, network %.2f B/message | enqueue %.2f us/message, flush %.2f ms total | client frame p95 %.2f ms | client Lua delta %+.1f KB")
         :format(passed and "PASS" or "FAIL", label, received, attempted, invalid, received / math.max(elapsed, 0.000001),
-            wireBytes / math.max(received, 1), packets, enqueue / attempted * 1e6, flush * 1000, frameP95, memoryDelta))
+            wireBytes / math.max(received, 1), packets, networkBytesPerMessage, enqueue / attempted * 1e6, flush * 1000, frameP95, memoryDelta))
 end
 
 local function runUplink(label)
@@ -78,8 +80,11 @@ local function runUplink(label)
     local stopSamples = sampleWindow()
     local started = os.clock()
     local enqueue, flush, sent = 0, 0, 0
-    for _ = 1, CONFIG.steps do
+    -- Roblox smooths DataSendKbps, so only the second half is measured.
+    local half, halfStarted, rateSum = CONFIG.steps / 2, started, 0
+    for step = 1, CONFIG.steps do
         RunService.Heartbeat:Wait()
+        if step == half then halfStarted = os.clock() elseif step > half then rateSum += Stats.DataSendKbps end
         local t0 = os.clock()
         for _ = 1, CONFIG.perStep do
             local accepted = Net.MyEvent.Fire(entities[sent % #entities + 1])
@@ -91,6 +96,7 @@ local function runUplink(label)
         Net.StepReplication()
         flush += os.clock() - t0
     end
+    local seconds = os.clock() - halfStarted
     local delivery
     local deadline = os.clock() + CONFIG.drainTimeout
     repeat
@@ -102,7 +108,8 @@ local function runUplink(label)
     delivery = Control:InvokeServer("Finish")
     local elapsed = os.clock() - started
     local frameP95, memory = stopSamples()
-    report(label, total, delivery.received, delivery.invalid, delivery.wireBytes, delivery.packets, enqueue, flush, elapsed, frameP95, memory)
+    report(label, total, delivery.received, delivery.invalid, delivery.wireBytes, delivery.packets, enqueue, flush, elapsed, frameP95, memory,
+        rateSum / half * 1000 * seconds / (half * CONFIG.perStep))
 end
 
 local function runDownlink(label, eventName, pattern)
@@ -120,7 +127,7 @@ local function runDownlink(label, eventName, pattern)
     active = nil
     assert(metrics.sent == total, "Server did not enqueue the requested workload")
     report(label, total, delivery.received, delivery.invalid, delivery.wireBytes, delivery.packets,
-        metrics.enqueueSeconds, metrics.flushSeconds, elapsed, frameP95, memory)
+        metrics.enqueueSeconds, metrics.flushSeconds, elapsed, frameP95, memory, metrics.networkBytesPerMessage)
 end
 
 local function runPing()
@@ -140,7 +147,8 @@ end
 
 local function main()
     task.wait(2)
-    print("NetRay benchmark: raw buffer bytes BEFORE Roblox compression; timings cover enqueue and explicit flush, not total networking CPU.")
+    print("NetRay benchmark: raw bytes are BEFORE Roblox compression; timings cover enqueue and explicit flush, not total networking CPU.")
+    print("Network bytes are estimated from the sender's DataSendKbps: after compression, including other game traffic but not packet overhead.")
     print("Frame times and Lua memory are client-wide. GC can make memory deltas negative. Use one Studio client for comparable results.")
     runPing()
     local cases = {}

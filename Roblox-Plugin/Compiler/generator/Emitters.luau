@@ -142,6 +142,11 @@ local function getCFrameComponentTypes(typeDef: Ast.Type): (Ast.Type, Ast.Type)
     return posType, rotType
 end
 
+-- Integer rotations split one turn into equal steps. Angles past the last step wrap to the same direction.
+local function rotationStepsPerRadian(rotKind: string): number?
+    return INTEGER_RANGES[rotKind] and 256 ^ PRIMITIVE_BYTES[rotKind] / (2 * math.pi)
+end
+
 local function emitNumericBounds(lines, depth, typeDef, valueExpr, label, validateLevel)
     if typeDef.min ~= nil then
         addLine(lines, depth, ("if not (%s >= %.17g) then"):format(valueExpr, typeDef.min))
@@ -989,6 +994,12 @@ local function emitWriteForType(
         addLine(lines, depth, ("%s(%s, %s, %s.Z)"):format(posWriter, bufferVar, offsetVar, posVar))
         addLine(lines, depth, ("%s += %d"):format(offsetVar, posBytes))
         addLine(lines, depth, ("local %s, %s, %s = %s:ToOrientation()"):format(rxVar, ryVar, rzVar, cframeVar))
+        local rotSteps = rotationStepsPerRadian(rotKind)
+        if rotSteps ~= nil then
+            for _, angle in { rxVar, ryVar, rzVar } do
+                addLine(lines, depth, ("%s = math.round(%s * %.17g)"):format(angle, angle, rotSteps))
+            end
+        end
         addLine(lines, depth, ("%s(%s, %s, %s)"):format(rotWriter, bufferVar, offsetVar, rxVar))
         addLine(lines, depth, ("%s += %d"):format(offsetVar, rotBytes))
         addLine(lines, depth, ("%s(%s, %s, %s)"):format(rotWriter, bufferVar, offsetVar, ryVar))
@@ -1635,6 +1646,12 @@ local function emitReadForType(
         addLine(lines, depth, ("local %s = %s(%s, %s + %d)"):format(rxVar, rotReader, payloadVar, offsetVar, rotBaseOffset))
         addLine(lines, depth, ("local %s = %s(%s, %s + %d)"):format(ryVar, rotReader, payloadVar, offsetVar, rotBaseOffset + rotBytes))
         addLine(lines, depth, ("local %s = %s(%s, %s + %d)"):format(rzVar, rotReader, payloadVar, offsetVar, rotBaseOffset + rotBytes * 2))
+        local rotSteps = rotationStepsPerRadian(rotKind)
+        if rotSteps ~= nil then
+            for _, angle in { rxVar, ryVar, rzVar } do
+                addLine(lines, depth, ("%s *= %.17g"):format(angle, 1 / rotSteps))
+            end
+        end
         for _, component in { pxVar, pyVar, pzVar } do
             emitDecodedBounds(lines, depth, posType, component, label, validateLevel)
         end

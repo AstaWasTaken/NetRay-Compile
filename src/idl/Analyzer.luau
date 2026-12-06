@@ -83,6 +83,13 @@ for name in LIMIT_DEFAULTS do
 end
 table.sort(OPTION_NAMES)
 
+local NARROWER_KINDS: { [string]: { string } } = {
+    u16 = { "u8", "i8" },
+    i16 = { "u8", "i8" },
+    u32 = { "u8", "i8", "u16", "i16" },
+    i32 = { "u8", "i8", "u16", "i16" },
+}
+
 local LENGTH_KINDS: { [string]: boolean } = { string = true, buffer = true, array = true, fixedarray = true, map = true }
 
 -- Words Compiler.verifyForbidden rejects in generated code that can also appear inside an identifier.
@@ -156,6 +163,20 @@ local function checkRange(typeDef: Ast.Type, label: string)
             error(("%s length cannot be negative (%s)"):format(label, tostring(bound)), 0)
         end
     end
+end
+
+-- Send u32(0..100) as a u8. `name` keeps the declared type for generated Luau types.
+local function narrowInteger(typeDef: Ast.Type): Ast.Type
+    if typeDef.min == nil and typeDef.max == nil then
+        return typeDef
+    end
+    for _, kind in NARROWER_KINDS[typeDef.kind] or {} do
+        local declared, narrow = Ast.INTEGER_RANGES[typeDef.kind], Ast.INTEGER_RANGES[kind]
+        if (typeDef.min or declared.min) >= narrow.min and (typeDef.max or declared.max) <= narrow.max then
+            return { kind = kind, name = typeDef.name or typeDef.kind, min = typeDef.min, max = typeDef.max }
+        end
+    end
+    return typeDef
 end
 
 local function validateLimit(name: string, value: number, integer: boolean)
@@ -386,6 +407,10 @@ local function analyze(schema: Ast.Schema, remoteScope: string): AnalyzedSchema
 
     function checkType(typeDef: Ast.Type, label: string)
         checkRange(typeDef, label)
+        local rotation = typeDef.kind == "cframe" and typeDef.key :: any
+        if rotation and Ast.INTEGER_RANGES[rotation.kind] and (rotation.min or rotation.max) then
+            error(("%s cannot limit an integer rotation; %s already covers exactly one turn"):format(label, rotation.kind), 0)
+        end
         checkNamedType(typeDef.kind)
         for _, child in { typeDef.value or false, typeDef.key or false } do
             if type(child) == "table" then
@@ -482,13 +507,10 @@ local function analyze(schema: Ast.Schema, remoteScope: string): AnalyzedSchema
                 resolved.fields = fields
                 return resolved
             end
-            if kind == "cframe" then
-                if resolved.value ~= nil then
-                    resolved.value = resolveType((resolved.value :: any) :: Ast.Type)
-                end
-                if resolved.key ~= nil then
-                    resolved.key = resolveType((resolved.key :: any) :: Ast.Type)
-                end
+            if kind == "cframe" and resolved.value ~= nil then
+                -- Rotation defaults to the position's type but not its range, and integer rotation uses every bit.
+                resolved.key = resolved.key or { kind = resolved.value.kind }
+                resolved.value = resolveType((resolved.value :: any) :: Ast.Type)
                 return resolved
             end
             if resolved.value ~= nil then
@@ -525,7 +547,7 @@ local function analyze(schema: Ast.Schema, remoteScope: string): AnalyzedSchema
             }
         end
 
-        return typeDef
+        return narrowInteger(typeDef)
     end
 
     local function resolveParams(params: { Ast.Param })

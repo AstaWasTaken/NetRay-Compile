@@ -6,10 +6,12 @@ title: Changelog
 
 ## Unreleased
 
-The binary format is unchanged. Regenerate Server, Client and Types together as usual.
+The binary format has changed. Regenerate Server, Client and Types together, and do not mix them with modules from older versions. Schemas do not need changes.
 
 ### Changed
 
+- Integers with a declared range use the smallest type that holds it: `u32(0..100)` is sent as 1 byte instead of 4. With `Validate = Off`, a value outside its range can now arrive as a different number.
+- Events with passthrough values no longer send a separate count for each message, saving 9 bytes per message before Roblox compression.
 - Mixing `FireAll` with `Fire`, `FireList` or `FireExcept` no longer splits batches. Order is kept within each event, but a `FireAll` and a targeted send of **different** events can now arrive in either order. See [queueing and batching](/runtime-model#queueing-and-batching).
 - Unreliable `Fire`, `FireList` and `FireExcept` are now batched per player and sent on the next flush instead of immediately. A failed remote call is counted and warned about instead of throwing from `Fire`.
 - Targeted batches write a repeated event ID once, as broadcasts already did.
@@ -20,6 +22,8 @@ The binary format is unchanged. Regenerate Server, Client and Types together as 
 
 ### Fixed
 
+- CFrames with integer rotation, such as `cframe<f32, i16>`, rounded rotation to whole radians. They now keep it to about 0.006° for 16-bit types and 1.4° for 8-bit types. Ranges on integer rotations are compile errors.
+- `cframe<f32(0..100)>` applied the position range to rotation as well.
 - Messages combining a fixed array with a string, array, map or optional never arrived, and could overwrite the next queued message.
 - A tiny forged packet could make the server run an empty event billions of times, even with `Rate` set.
 - With `Basic` or `Full`, an instance missing on the receiver discarded the rest of the batch, which could leave compressed events showing wrong values.

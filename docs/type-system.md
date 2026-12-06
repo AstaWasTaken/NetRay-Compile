@@ -27,6 +27,18 @@ Type aliases are normalized internally. For example, `boolean` and `bool` are tr
 - **CFrame** is serialized using `ToOrientation()`. This handles rotations compactly but may introduce minor precision loss or gimbal lock near vertical orientations.
 :::
 
+### CFrame Precision
+
+`cframe<position, rotation>` sets the type of each part. With one type, such as `cframe<f32>`, both parts use it.
+
+| Type | Bytes | Position | Rotation step |
+| :--- | :--- | :--- | :--- |
+| `cframe` | 24 | `f32` | `f32` radians |
+| `cframe<f32, i16>` | 18 | `f32` | about 0.006° |
+| `cframe<f32, i8>` | 15 | `f32` | about 1.4° |
+
+Integer rotations divide one full turn into equal steps, so they cannot have a range. Integer positions hold whole studs only.
+
 ## Numeric Ranges
 When validation is enabled (`Validate` option), integers are checked against these ranges:
 
@@ -38,6 +50,18 @@ When validation is enabled (`Validate` option), integers are checked against the
 | `i16` | `-32,768` to `32,767` |
 | `u32` | `0` to `4,294,967,295` |
 | `i32` | `-2,147,483,648` to `2,147,483,647` |
+
+### Declared Ranges
+
+A range such as `u32(0..100)` also picks the smallest integer type that holds it, so this one is sent as 1 byte. The generated Luau type stays `u32`. Float ranges do not change the size.
+
+| Declared | Sent as |
+| :--- | :--- |
+| `u32(0..100)` | `u8` |
+| `i16(-100..100)` | `i8` |
+| `u32(0..60000)` | `u16` |
+
+With `Validate = Off`, a value outside its declared range can arrive as a different number. `Basic` and `Full` reject it when sending.
 
 **Notes:**
 - Bare floating-point types use IEEE 754 values. Declared numeric ranges are checked; a bounded float rejects NaN.

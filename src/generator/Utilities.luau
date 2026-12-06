@@ -266,7 +266,7 @@ end
 local function toLuauType(typeDef: Ast.Type): string
     local kind = normalizeTypeKind(typeDef.kind)
     if isNumericKind(kind) then
-        return kind
+        return typeDef.name or kind
     end
     if kind == "bool" then
         return "boolean"

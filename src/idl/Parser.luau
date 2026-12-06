@@ -433,8 +433,6 @@ local function parse(tokens: { Token }): Ast.Schema
                     posType = parseType()
                     if accept("symbol", ",") then
                         rotType = parseType()
-                    else
-                        rotType = posType
                     end
                     expect("symbol", ">")
                 end

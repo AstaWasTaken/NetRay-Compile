@@ -17,13 +17,9 @@ type DecodedParamPlan = Types.DecodedParamPlan
 type DecodeVarMeta = Types.DecodeVarMeta
 type DecodeVarCursor = Types.DecodeVarCursor
 
-local EMPTY_PARAMS = Types.EMPTY_PARAMS
 local LUAU_KEYWORDS = Types.LUAU_KEYWORDS
 local PRIMITIVE_BYTES = Types.PRIMITIVE_BYTES
-local PRIMITIVE_WRITERS = Types.PRIMITIVE_WRITERS
-local PRIMITIVE_READERS = Types.PRIMITIVE_READERS
 local MAX_FIXED_LENGTH_BOUND = Types.MAX_FIXED_LENGTH_BOUND
-local MAX_VARINT_LENGTH = Types.MAX_VARINT_LENGTH
 local function widthForBound(maxValue: number): WidthInfo
     if maxValue <= 255 then
         return {
@@ -382,11 +378,16 @@ local function toLuauType(typeDef: Ast.Type): string
     return kind
 end
 
+-- Prefixed so schema names cannot shadow the locals and globals that generated functions use.
+local function localParamName(param: Ast.Param): string
+    return "p_" .. param.name
+end
+
 local function typedParamList(params: { Ast.Param }): string
     local chunks: { string } = {}
     for index = 1, #params do
         local param = params[index]
-        chunks[#chunks + 1] = ("%s: %s"):format(param.name, toLuauType(param.type))
+        chunks[#chunks + 1] = ("%s: %s"):format(localParamName(param), toLuauType(param.type))
     end
     return join(chunks)
 end
@@ -556,7 +557,7 @@ end
 local function paramNames(params: { Ast.Param }): { string }
     local names: { string } = {}
     for index = 1, #params do
-        names[#names + 1] = params[index].name
+        names[#names + 1] = localParamName(params[index])
     end
     return names
 end
@@ -902,13 +903,9 @@ local function fixedBytesForCanonicalType(
     if kind == "bool" then
         return 1
     end
-    if kind == "string" or kind == "array" or kind == "map" or kind == "optional" then
+    -- Fixed arrays are written and read in the variable section, like every other collection.
+    if kind == "string" or kind == "array" or kind == "fixedarray" or kind == "map" or kind == "optional" then
         return 0
-    end
-    -- FixedArray with fixed-size elements: compute total serialized size
-    if kind == "fixedarray" then
-        local fixedSize = computeFixedByteSize(typeDef, structByName, seenStructs)
-        return if fixedSize ~= nil then fixedSize else 0
     end
     local structDecl = structByName[kind]
     if structDecl ~= nil then
@@ -962,7 +959,6 @@ return {
     sanitizeIdentifier = sanitizeIdentifier,
     addLine = addLine,
     nextTemp = nextTemp,
-    splitParams = splitParams,
     getPassthroughTypeName = getPassthroughTypeName,
     normalizeTypeKind = normalizeTypeKind,
     isNumericKind = isNumericKind,
@@ -982,6 +978,7 @@ return {
     messageServerApiTypeName = messageServerApiTypeName,
     collectMessages = collectMessages,
     buildScopeTables = buildScopeTables,
+    localParamName = localParamName,
     paramNames = paramNames,
     luauTypeFieldKey = luauTypeFieldKey,
     fieldAccessExpr = fieldAccessExpr,
@@ -996,7 +993,6 @@ return {
     computeFixedByteSize = computeFixedByteSize,
     canSingleAdvanceSkipForFixedType = canSingleAdvanceSkipForFixedType,
     offsetExpr = offsetExpr,
-    typeHasVariableLength = typeHasVariableLength,
     paramsHaveVariableLength = paramsHaveVariableLength,
     fixedBytesForCanonicalType = fixedBytesForCanonicalType,
     fixedBytesForCanonicalParams = fixedBytesForCanonicalParams,

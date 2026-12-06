@@ -9,7 +9,29 @@ permissions:
   contents: write
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rokit
+        shell: bash
+        run: |
+          curl -sSf https://raw.githubusercontent.com/rojo-rbx/rokit/main/scripts/install.sh | bash
+          echo "$HOME/.rokit/bin" >> "$GITHUB_PATH"
+
+      - name: Run tests
+        shell: bash
+        run: |
+          rokit trust lune-org/lune rojo-rbx/rojo
+          rokit install
+          for name in run audit protocol codec-improvements runtime-improvements schema-improvements serialization-fast-paths client-compression safe-fixes batching release-output; do
+            lune run "tests/$name.luau"
+          done
+
   create-release:
+    needs: test
     runs-on: ubuntu-latest
     steps:
       - name: Create GitHub release

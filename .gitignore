@@ -19,8 +19,9 @@ docs/pnpm-debug.log*
 # Local CLI build/test output
 dist/
 
-# Local Benchmark and tests
+# Local Benchmark, and tests that need files from it
 Benchmark/
-tests/
+tests/comparison-*.luau
+tests/codec-debug.luau
 
 .vscode/

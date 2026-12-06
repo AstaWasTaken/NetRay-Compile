@@ -4,6 +4,33 @@ title: Changelog
 
 # Changelog
 
+## Unreleased
+
+The binary format is unchanged. Regenerate Server, Client and Types together as usual.
+
+### Changed
+
+- Mixing `FireAll` with `Fire`, `FireList` or `FireExcept` no longer splits batches. Order is kept within each event, but a `FireAll` and a targeted send of **different** events can now arrive in either order. See [queueing and batching](/runtime-model#queueing-and-batching).
+- Unreliable `Fire`, `FireList` and `FireExcept` are now batched per player and sent on the next flush instead of immediately. A failed remote call is counted and warned about instead of throwing from `Fire`.
+- Targeted batches write a repeated event ID once, as broadcasts already did.
+- `MaxBatchBytes` and `MaxBatchMessages` now limit each player's targeted batch separately instead of all players together.
+- `MaxBatchMessages` now defaults to `65535` and `MaxUnreliableBytes` to `900`. Set either to `0` for the previous unlimited behavior. A single unreliable message over 900 bytes is rejected with a warning; set `option MaxUnreliableBytes = 1000;` if you need the extra room.
+- `Validate = Off` no longer checks numeric ranges when receiving. Use `Basic`, or check client values in your handlers.
+- These are now compile errors: unknown options, duplicate fields/values/variants, reversed or impossible ranges, recursive types, type names that match a built-in, and names containing a banned word.
+
+### Fixed
+
+- Messages combining a fixed array with a string, array, map or optional never arrived, and could overwrite the next queued message.
+- A tiny forged packet could make the server run an empty event billions of times, even with `Rate` set.
+- With `Basic` or `Full`, an instance missing on the receiver discarded the rest of the batch, which could leave compressed events showing wrong values.
+- With `Basic` or `Full`, values exactly on an `f16` or `f32` limit, such as `0.1` in `f32(0..0.1)`, were rejected by the receiver.
+- With `Basic` or `Full`, senders now check numeric ranges in messages that also contain strings or collections, and inside fixed arrays. Previously only the receiver did, which discarded the batch.
+- Passthrough values could arrive as `nil` when other messages in the same batch had none.
+- Unreliable batches now count passthrough values toward `MaxUnreliableBytes`. Previously Roblox could drop the whole packet, including events without passthrough values.
+- A remote call that threw caused its batch to be sent again with every passthrough value missing.
+- Parameter names such as `player`, `len` or `create` no longer break generated code.
+- Generated modules no longer contain unused skip and encode functions.
+
 ## v0.2.0 {#v0-2-0}
 
 ### Defaults

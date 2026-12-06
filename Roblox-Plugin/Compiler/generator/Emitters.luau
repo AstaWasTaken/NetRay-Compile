@@ -9,10 +9,8 @@ local Utilities = require(script.Parent.Utilities)
 
 type EmitState = Types.EmitState
 type WidthInfo = Types.WidthInfo
-type LengthPrefixInfo = Types.LengthPrefixInfo
 type DecodeStructMode = Types.DecodeStructMode
 type DecodedLeaf = Types.DecodedLeaf
-type DecodedParamPlan = Types.DecodedParamPlan
 type DecodeVarMeta = Types.DecodeVarMeta
 type DecodeVarCursor = Types.DecodeVarCursor
 
@@ -40,12 +38,15 @@ local computeFixedByteSize = Utilities.computeFixedByteSize
 local fixedBytesForType = Utilities.fixedBytesForType
 local canSingleAdvanceSkipForFixedType = Utilities.canSingleAdvanceSkipForFixedType
 local offsetExpr = Utilities.offsetExpr
+local paramsHaveVariableLength = Utilities.paramsHaveVariableLength
+local fixedBytesForCanonicalType = Utilities.fixedBytesForCanonicalType
+local fixedBytesForCanonicalParams = Utilities.fixedBytesForCanonicalParams
+local consumeDecodeVarMeta = Utilities.consumeDecodeVarMeta
 local widthForBound = Utilities.widthForBound
 local join = Utilities.join
 local paramNames = Utilities.paramNames
 local collectDecodedLeafNames = Utilities.collectDecodedLeafNames
 local buildDecodedParamPlans = Utilities.buildDecodedParamPlans
-local sanitizeIdentifier = Utilities.sanitizeIdentifier
 local getPassthroughTypeName = Utilities.getPassthroughTypeName
 local toLuauType = Utilities.toLuauType
 
@@ -143,15 +144,39 @@ end
 
 local function emitNumericBounds(lines, depth, typeDef, valueExpr, label, validateLevel)
     if typeDef.min ~= nil then
-        addLine(lines, depth, ("if not (%s >= %s) then"):format(valueExpr, tostring(typeDef.min)))
+        addLine(lines, depth, ("if not (%s >= %.17g) then"):format(valueExpr, typeDef.min))
         emitError(lines, depth + 1, validateLevel, label .. " below minimum or NaN", "ERR_SCHEMA")
         addLine(lines, depth, "end")
     end
     if typeDef.max ~= nil then
-        addLine(lines, depth, ("if not (%s <= %s) then"):format(valueExpr, tostring(typeDef.max)))
+        addLine(lines, depth, ("if not (%s <= %.17g) then"):format(valueExpr, typeDef.max))
         emitError(lines, depth + 1, validateLevel, label .. " above maximum or NaN", "ERR_SCHEMA")
         addLine(lines, depth, "end")
     end
+end
+
+local FLOAT_FORMATS = { f16 = { mantissaBits = 10, minExponent = -14 }, f32 = { mantissaBits = 23, minExponent = -126 } }
+
+-- Round a limit as the wire does, so a value sitting exactly on it survives the trip.
+local function roundToWire(kind: string, value: number?): number?
+    local format = FLOAT_FORMATS[kind]
+    if value == nil or value == 0 or format == nil then return value end
+    local _, exponent = math.frexp(math.abs(value))
+    local step = 2 ^ (math.max(exponent - 1, format.minExponent) - format.mantissaBits)
+    local scaled = value / step
+    local rounded = math.floor(scaled)
+    local remainder = scaled - rounded
+    if remainder > 0.5 or (remainder == 0.5 and rounded % 2 ~= 0) then rounded += 1 end
+    return rounded * step
+end
+
+-- Ranges are schema checks, so Validate = Off leaves them to the developer.
+local function emitDecodedBounds(lines, depth, typeDef, valueExpr, label, validateLevel)
+    if not isValidateBasicOrFull(validateLevel) then return end
+    emitNumericBounds(lines, depth, {
+        min = roundToWire(typeDef.kind, typeDef.min),
+        max = roundToWire(typeDef.kind, typeDef.max),
+    }, valueExpr, label, validateLevel)
 end
 
 local function uncheckedElementSize(typeDef, validateLevel, structByName): number?
@@ -167,6 +192,12 @@ local function uncheckedElementSize(typeDef, validateLevel, structByName): numbe
         end
     end
     return size
+end
+
+local function fixedArrayNeedsChecks(valueType, validateLevel, structByName): boolean
+    if validateLevel == "Off" then return false end
+    if normalizeTypeKind(valueType.kind) == "bool" then return isValidateFull(validateLevel) end
+    return uncheckedElementSize(valueType, validateLevel, structByName) == nil
 end
 
 local function emitFixedLengthWrite(
@@ -658,7 +689,7 @@ local function emitSizeForType(
                 error("Internal array length prefix mismatch")
             end
         end
-        if fixedArrayTotalSize ~= nil then
+        if fixedArrayTotalSize ~= nil and not fixedArrayNeedsChecks(valueType, validateLevel, structByName) then
             -- Entire fixedarray serialized size is compile-time known
             addLine(lines, depth, ("%s += %d"):format(sizeVar, fixedArrayTotalSize))
         elseif valueKind == "bool" then
@@ -770,6 +801,17 @@ local function emitSizeForType(
     end
 
     error(("Unsupported serialized type '%s' in %s"):format(kind, label))
+end
+
+-- Same checks for the flat layout, which counts a fixedarray's size as a constant.
+local function emitFixedArrayChecks(lines, state, depth, valueType, valueExpr, lenVar, label, validateLevel, structByName)
+    if not fixedArrayNeedsChecks(valueType, validateLevel, structByName) then return end
+    local indexVar = nextTemp(state, "checkIndex")
+    local unusedSize = nextTemp(state, "checkedSize")
+    addLine(lines, depth, ("local %s = 0"):format(unusedSize))
+    addLine(lines, depth, ("for %s = 1, %s do"):format(indexVar, lenVar))
+    emitSizeForType(lines, state, valueType, ("%s[%s]"):format(valueExpr, indexVar), label .. "[]", unusedSize, depth + 1, validateLevel, structByName, nil)
+    addLine(lines, depth, "end")
 end
 
 local function emitWriteBoolArray(lines, state, values, count, payload, offset, depth)
@@ -1295,7 +1337,7 @@ local function emitReadFixedFromBlock(
     local reader = PRIMITIVE_READERS[kind]
     if reader ~= nil then
         addLine(lines, depth, ("%s = (%s(%s, %s) :: %s)"):format(targetVar, reader, payloadVar, readOffset, toLuauType(typeDef)))
-        emitNumericBounds(lines, depth, typeDef, targetVar, label, validateLevel)
+        emitDecodedBounds(lines, depth, typeDef, targetVar, label, validateLevel)
         return
     end
 
@@ -1374,7 +1416,7 @@ local function emitReadFixedFromBlock(
         if #literalFields == #structDecl.fields then
             addLine(lines, depth, ("%s = { %s }"):format(targetVar, join(literalFields)))
             for _, field in structDecl.fields do
-                emitNumericBounds(lines, depth, field.type, fieldAccessExpr(targetVar, field.name), label .. "." .. field.name, validateLevel)
+                emitDecodedBounds(lines, depth, field.type, fieldAccessExpr(targetVar, field.name), label .. "." .. field.name, validateLevel)
             end
             return
         end
@@ -1436,7 +1478,7 @@ local function emitReadForType(
         emitError(lines, depth + 1, validateLevel, label .. " out of bounds", "ERR_BOUNDS")
         addLine(lines, depth, "end")
         addLine(lines, depth, ("%s = (%s(%s, %s) :: %s)"):format(targetVar, reader, payloadVar, offsetVar, toLuauType(typeDef)))
-        emitNumericBounds(lines, depth, typeDef, targetVar, label, validateLevel)
+        emitDecodedBounds(lines, depth, typeDef, targetVar, label, validateLevel)
         addLine(lines, depth, ("%s = %s"):format(offsetVar, fieldNext))
         return
     end
@@ -1555,10 +1597,10 @@ local function emitReadForType(
         addLine(lines, depth, ("local %s = %s(%s, %s + %d)"):format(yVar, componentReader, payloadVar, offsetVar, componentBytes))
         addLine(lines, depth, ("local %s = %s(%s, %s + %d)"):format(zVar, componentReader, payloadVar, offsetVar, componentBytes * 2))
         for _, component in { xVar, yVar, zVar } do
-            emitNumericBounds(lines, depth, componentType, component, label, validateLevel)
+            emitDecodedBounds(lines, depth, componentType, component, label, validateLevel)
         end
         addLine(lines, depth, ("%s = Vector3.new(%s, %s, %s)"):format(targetVar, xVar, yVar, zVar))
-        emitNumericBounds(lines, depth, typeDef, targetVar .. ".Magnitude", label, validateLevel)
+        emitDecodedBounds(lines, depth, typeDef, targetVar .. ".Magnitude", label, validateLevel)
         addLine(lines, depth, ("%s = %s"):format(offsetVar, vectorNext))
         return
     end
@@ -1594,10 +1636,10 @@ local function emitReadForType(
         addLine(lines, depth, ("local %s = %s(%s, %s + %d)"):format(ryVar, rotReader, payloadVar, offsetVar, rotBaseOffset + rotBytes))
         addLine(lines, depth, ("local %s = %s(%s, %s + %d)"):format(rzVar, rotReader, payloadVar, offsetVar, rotBaseOffset + rotBytes * 2))
         for _, component in { pxVar, pyVar, pzVar } do
-            emitNumericBounds(lines, depth, posType, component, label, validateLevel)
+            emitDecodedBounds(lines, depth, posType, component, label, validateLevel)
         end
         for _, component in { rxVar, ryVar, rzVar } do
-            emitNumericBounds(lines, depth, rotType, component, label, validateLevel)
+            emitDecodedBounds(lines, depth, rotType, component, label, validateLevel)
         end
         addLine(lines, depth, ("%s = CFrame.new(%s, %s, %s) * CFrame.fromOrientation(%s, %s, %s)"):format(targetVar, pxVar, pyVar, pzVar, rxVar, ryVar, rzVar))
         addLine(lines, depth, ("%s = %s"):format(offsetVar, cframeNext))
@@ -2493,97 +2535,6 @@ local function emitSkipForType(
     error(("Unsupported serialized type '%s' in skip path"):format(kind))
 end
 
-local function typeHasVariableLength(
-    typeDef: Ast.Type,
-    structByName: { [string]: Ast.Struct },
-    seenStructs: { [string]: boolean }
-): boolean
-    local kind = normalizeTypeKind(typeDef.kind)
-    if kind == "string" or kind == "array" or kind == "map" or kind == "optional" then
-        return true
-    end
-    -- FixedArray: variable only if element type is variable-length
-    if kind == "fixedarray" then
-        local fixedSize = computeFixedByteSize(typeDef, structByName, seenStructs)
-        return fixedSize == nil
-    end
-    if PRIMITIVE_BYTES[kind] ~= nil or kind == "bool" then
-        return false
-    end
-    local structDecl = structByName[kind]
-    if structDecl ~= nil then
-        if seenStructs[kind] then
-            return false
-        end
-        seenStructs[kind] = true
-        for fieldIndex = 1, #structDecl.fields do
-            if typeHasVariableLength(structDecl.fields[fieldIndex].type, structByName, seenStructs) then
-                seenStructs[kind] = nil
-                return true
-            end
-        end
-        seenStructs[kind] = nil
-        return false
-    end
-    return false
-end
-
-local function paramsHaveVariableLength(params: { Ast.Param }, structByName: { [string]: Ast.Struct }): boolean
-    local seenStructs: { [string]: boolean } = {}
-    for index = 1, #params do
-        if typeHasVariableLength(params[index].type, structByName, seenStructs) then
-            return true
-        end
-    end
-    return false
-end
-
-local function fixedBytesForCanonicalType(
-    typeDef: Ast.Type,
-    structByName: { [string]: Ast.Struct },
-    seenStructs: { [string]: boolean }
-): number
-    local kind = normalizeTypeKind(typeDef.kind)
-    local primitiveBytes = PRIMITIVE_BYTES[kind]
-    if primitiveBytes ~= nil then
-        return primitiveBytes
-    end
-    if kind == "bool" then
-        return 1
-    end
-    if kind == "string" or kind == "array" or kind == "map" or kind == "optional" then
-        return 0
-    end
-    -- FixedArray with fixed-size elements: compute total serialized size
-    if kind == "fixedarray" then
-        local fixedSize = computeFixedByteSize(typeDef, structByName, seenStructs)
-        return if fixedSize ~= nil then fixedSize else 0
-    end
-    local structDecl = structByName[kind]
-    if structDecl ~= nil then
-        if seenStructs[kind] then
-            return 0
-        end
-        seenStructs[kind] = true
-        local total = 0
-        for fieldIndex = 1, #structDecl.fields do
-            total += fixedBytesForCanonicalType(structDecl.fields[fieldIndex].type, structByName, seenStructs)
-        end
-        seenStructs[kind] = nil
-        return total
-    end
-    return 0
-end
-
-local function fixedBytesForCanonicalParams(params: { Ast.Param }, structByName: { [string]: Ast.Struct }): number
-    local seenStructs: { [string]: boolean } = {}
-    local total = 0
-    for index = 1, #params do
-        total += fixedBytesForCanonicalType(params[index].type, structByName, seenStructs)
-    end
-    return total
-end
-
 local function emitCanonicalSizeForType(
     lines: { string },
     state: EmitState,
@@ -2613,6 +2564,9 @@ local function emitCanonicalSizeForType(
                 emitError(lines, depth + 1, validateLevel, label .. " out of range", "ERR_SCHEMA")
                 addLine(lines, depth, "end")
             end
+        end
+        if isValidateBasicOrFull(validateLevel) then
+            emitNumericBounds(lines, depth, typeDef, valueExpr, label, validateLevel)
         end
         return
     end
@@ -2782,9 +2736,8 @@ local function emitCanonicalSizeForType(
                 error("Internal array length prefix mismatch")
             end
         end
-        if fixedArrayTotalSize ~= nil then
-            -- Entire fixedarray serialized size is compile-time known (already counted in canonical fixed)
-            -- No additional size contribution needed (already in fixedBytesForCanonicalType)
+        if fixedArrayTotalSize ~= nil and not fixedArrayNeedsChecks(valueType, validateLevel, structByName) then
+            addLine(lines, depth, ("%s += %d"):format(varSizeVar, fixedArrayTotalSize))
         elseif valueKind == "bool" then
             if isValidateFull(validateLevel) then
                 local boolValue = nextTemp(state, "arrayBoolValue")
@@ -3097,15 +3050,6 @@ local function emitWriteCanonicalForType(
     error(("Unsupported canonical serialized type '%s' in write path"):format(kind))
 end
 
-local function consumeDecodeVarMeta(metas: { DecodeVarMeta }, cursor: DecodeVarCursor, expectedKind: string): DecodeVarMeta
-    local meta = metas[cursor.index]
-    if meta == nil or meta.kind ~= expectedKind then
-        error(("Internal canonical decode metadata mismatch (expected %s)"):format(expectedKind))
-    end
-    cursor.index += 1
-    return meta
-end
-
 local function emitDecodeCanonicalPrefixForType(
     lines: { string },
     state: EmitState,
@@ -3301,7 +3245,7 @@ local function emitDecodeCanonicalDataForType(
     local primitiveBytes = PRIMITIVE_BYTES[kind]
     if reader ~= nil and primitiveBytes ~= nil then
         addLine(lines, depth, ("%s = (%s(%s, %s) :: %s)"):format(targetVar, reader, payloadVar, fixedVar, toLuauType(typeDef)))
-        emitNumericBounds(lines, depth, typeDef, targetVar, label, validateLevel)
+        emitDecodedBounds(lines, depth, typeDef, targetVar, label, validateLevel)
         addLine(lines, depth, ("%s += %d"):format(fixedVar, primitiveBytes))
         return
     end
@@ -3917,6 +3861,7 @@ local function emitFlatSizeForType(
             addLine(lines, 1, ("if %s ~= %d then"):format(lenVar, fixedLength))
             emitError(lines, 2, validateLevel, label .. " has invalid fixedarray length", "ERR_SCHEMA")
             addLine(lines, 1, "end")
+            emitFixedArrayChecks(lines, state, 1, typeDef.value, valueExpr, lenVar, label, validateLevel, structByName)
             terms[#terms + 1] = tostring(fixedSize)
             return
         end
@@ -4069,7 +4014,7 @@ local function emitCodecFunctions(
                     lines,
                     sizeState,
                     param.type,
-                    param.name,
+                    encodeArgs[index],
                     labelPrefix .. "." .. param.name,
                     "totalSize",
                     1,
@@ -4360,20 +4305,9 @@ end
 
 return {
     emitSizeForType = emitSizeForType,
-    emitWriteForType = emitWriteForType,
-    emitWriteFixedToBlock = emitWriteFixedToBlock,
-    emitReserveInline = emitReserveInline,
-    emitReadFixedFromBlock = emitReadFixedFromBlock,
-    emitReadForType = emitReadForType,
-    emitSkipForType = emitSkipForType,
     emitCanonicalSizeForType = emitCanonicalSizeForType,
     emitWriteCanonicalForType = emitWriteCanonicalForType,
-    emitDecodeCanonicalPrefixForType = emitDecodeCanonicalPrefixForType,
-    emitDecodeCanonicalDataForType = emitDecodeCanonicalDataForType,
-    emitSkipCanonicalDataForType = emitSkipCanonicalDataForType,
-    canEmitFlatSizeType = canEmitFlatSizeType,
     canEmitFlatTopLevelSize = canEmitFlatTopLevelSize,
-    emitFlatSizeForType = emitFlatSizeForType,
     emitFlatTopLevelSize = emitFlatTopLevelSize,
     emitCodecFunctions = emitCodecFunctions,
     emitSkipFunction = emitSkipFunction,

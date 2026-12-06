@@ -107,4 +107,13 @@ local LUAU_KEYWORDS: { [string]: boolean } = {
     ["type"] = true,
 }
 
-return { LUAU_KEYWORDS = LUAU_KEYWORDS }
+local INTEGER_RANGES: { [string]: { min: number, max: number } } = {
+    u8 = { min = 0, max = 255 },
+    i8 = { min = -128, max = 127 },
+    u16 = { min = 0, max = 65535 },
+    i16 = { min = -32768, max = 32767 },
+    u32 = { min = 0, max = 4294967295 },
+    i32 = { min = -2147483648, max = 2147483647 },
+}
+
+return { LUAU_KEYWORDS = LUAU_KEYWORDS, INTEGER_RANGES = INTEGER_RANGES }

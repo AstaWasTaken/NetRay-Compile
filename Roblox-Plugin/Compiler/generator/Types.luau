@@ -61,8 +61,6 @@ export type DecodeVarCursor = {
     index: number,
 }
 
-local EMPTY_PARAMS: { Ast.Param } = {}
-
 local LUAU_KEYWORDS = Ast.LUAU_KEYWORDS
 
 local PRIMITIVE_BYTES: { [string]: number } = {
@@ -101,20 +99,12 @@ local PRIMITIVE_READERS: { [string]: string } = {
     f64 = "readf64",
 }
 
-local INTEGER_RANGES: { [string]: IntegerRange } = {
-    u8 = { min = 0, max = 255 },
-    i8 = { min = -128, max = 127 },
-    u16 = { min = 0, max = 65535 },
-    i16 = { min = -32768, max = 32767 },
-    u32 = { min = 0, max = 4294967295 },
-    i32 = { min = -2147483648, max = 2147483647 },
-}
+local INTEGER_RANGES: { [string]: IntegerRange } = Ast.INTEGER_RANGES
 
 local MAX_FIXED_LENGTH_BOUND = 65535
 local MAX_VARINT_LENGTH = 4294967295
 
 return {
-    EMPTY_PARAMS = EMPTY_PARAMS,
     LUAU_KEYWORDS = LUAU_KEYWORDS,
     PRIMITIVE_BYTES = PRIMITIVE_BYTES,
     PRIMITIVE_WRITERS = PRIMITIVE_WRITERS,

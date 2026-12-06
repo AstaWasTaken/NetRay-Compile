@@ -16,13 +16,25 @@ The server creates missing remotes and rejects incompatible existing classes. Th
 
 ## Queueing and Batching
 
-Client event sends serialize into channel arenas and flush on `RunService.Heartbeat` or `Net.StepReplication()`. Reliable server sends to individual players are queued and grouped per recipient. Broadcast boundaries preserve the order of preceding targeted reliable sends. Some server send paths send directly; a successful `Fire*` result is not a delivery acknowledgment.
+Client event sends serialize into channel arenas and flush on `RunService.Heartbeat` or `Net.StepReplication()`. Server `Fire`, `FireList` and `FireExcept` messages are queued per recipient and flush at the same time, on both channels. A successful `Fire*` result is not a delivery acknowledgment.
+
+Each flush sends `FireAll` messages first, then targeted messages. On the reliable channel this gives the following order:
+
+- Messages of the **same event** arrive in the order you sent them, even when you mix `FireAll` with targeted sends.
+- `FireAll` messages keep their order with each other, and so do targeted messages to one player.
+- A `FireAll` of one event and a targeted send of a **different** event can arrive in either order. Use the same kind of send for both if their order matters.
+
+`FireAll` on a compressed event is sent per player, so it counts as a targeted send here.
+
+To keep same-event order, calling `FireAll` while a targeted message of that event is waiting sends the waiting messages immediately. Alternating the two on one event many times per frame therefore batches poorly.
+
+Unreliable messages can still be lost or reordered by the network. A lost packet loses every message batched in it.
 
 Reliable and unreliable channels remain separate. Flush compacts contiguous runs of the same event ID when doing so saves bytes. It does not combine separated runs in a way that reorders messages.
 
-There is **no default NetRay batch-size, message-count, receive-rate, decode-work or polling-queue cap**. In particular, `2048` is an initial queue capacity, not a default message limit. The [optional limits](/options) activate only when configured.
+By default a batch holds at most `65535` messages and an unreliable buffer at most `900` bytes; larger queues are split into several sends. There is **no default reliable batch-size, receive-rate, decode-work or polling-queue cap**. The other [optional limits](/options) activate only when configured.
 
-An enabled batch limit flushes a queued batch early. A single oversized event is rejected rather than fragmented. Roblox transport restrictions still apply when NetRay limits are disabled.
+An enabled batch limit splits a queue into several sends. A single oversized event is rejected rather than fragmented. Roblox transport restrictions still apply when NetRay limits are disabled.
 
 ## Optional Delta Compression
 
@@ -58,7 +70,7 @@ Structural checks reject malformed lengths, truncated buffers and invalid tags e
 
 Server call/byte admission runs before decoding. Per-event rate limits may still need a schema-aware skip to find the next record. Compressed events must reconstruct and validate their bodies before per-event rate rejection so later records retain a valid baseline. Use global receive budgets when the goal is to reduce work before event decoding.
 
-A receive error stops the remainder of that invocation; it does not roll back callbacks already delivered. Runtime warnings are throttled to avoid flooding output. Drops and warnings are not an acknowledgment protocol.
+A message whose passthrough arguments fail validation, such as an instance that has not replicated yet, is skipped and the rest of the batch continues. Any other receive error stops the remainder of that invocation; it does not roll back callbacks already delivered. Runtime warnings are throttled to avoid flooding output. Drops and warnings are not an acknowledgment protocol.
 
 ## Callbacks and Polling
 

@@ -12,45 +12,31 @@ local Compression = require("./Compression")
 type MessageInfo = Types.MessageInfo
 type EmitState = Types.EmitState
 type WidthInfo = Types.WidthInfo
-type DecodeStructMode = Types.DecodeStructMode
 
 local addLine = Utilities.addLine
 local appendLines = Utilities.appendLines
 local concat = Utilities.concat
 local join = Utilities.join
-local indent = Utilities.indent
 local sanitizeIdentifier = Utilities.sanitizeIdentifier
-local normalizeTypeKind = Utilities.normalizeTypeKind
-local isValidateFull = Utilities.isValidateFull
-local isValidateBasicOrFull = Utilities.isValidateBasicOrFull
 local emitError = Utilities.emitError
-local nextTemp = Utilities.nextTemp
-local splitParams = Utilities.splitParams
 local paramNames = Utilities.paramNames
 local toLuauType = Utilities.toLuauType
 local typedParamList = Utilities.typedParamList
 local returnTypeExpr = Utilities.returnTypeExpr
 local callbackTypeExpr = Utilities.callbackTypeExpr
-local callableTypeExpr = Utilities.callableTypeExpr
-local callbackSignatureTypeExpr = Utilities.callbackSignatureTypeExpr
 local messageClientCallbackTypeName = Utilities.messageClientCallbackTypeName
 local messageServerCallbackTypeName = Utilities.messageServerCallbackTypeName
 local messageClientApiTypeName = Utilities.messageClientApiTypeName
 local messageServerApiTypeName = Utilities.messageServerApiTypeName
 local collectMessages = Utilities.collectMessages
 local buildScopeTables = Utilities.buildScopeTables
-local getPassthroughTypeName = Utilities.getPassthroughTypeName
 local canSendEvent = Utilities.canSendEvent
 local canReceiveEvent = Utilities.canReceiveEvent
 local getMessageIdWidthInfo = Utilities.getMessageIdWidthInfo
-local widthForBound = Utilities.widthForBound
-local resolveTypeBranding = Utilities.resolveTypeBranding
 local resolveDecodeStruct = Utilities.resolveDecodeStruct
 local expandDecodeParams = Utilities.expandDecodeParams
 local buildDecodedParamPlans = Utilities.buildDecodedParamPlans
 local collectDecodedLeafNames = Utilities.collectDecodedLeafNames
-local getStringBoundComment = Utilities.getStringBoundComment
-local fieldAccessExpr = Utilities.fieldAccessExpr
 local paramsHaveVariableLength = Utilities.paramsHaveVariableLength
 local fixedBytesForCanonicalParams = Utilities.fixedBytesForCanonicalParams
 
@@ -64,7 +50,6 @@ local emitWriteCanonicalForType = Emitters.emitWriteCanonicalForType
 local emitWriteParamsWithFixedBlocks = Emitters.emitWriteParamsWithFixedBlocks
 local canEmitFlatTopLevelSize = Emitters.canEmitFlatTopLevelSize
 
-local EMPTY_PARAMS: { Ast.Param } = {}
 
 local function tokenPattern(name: string): string
     return ("%%f[%%w_]%s%%f[^%%w_]"):format(name)
@@ -198,6 +183,24 @@ local function emitQueue(
     addLine(lines, 0, ("local %s_CURSOR = 0"):format(upper))
     addLine(lines, 0, ("local %s_QUEUE_SIZE = 0"):format(upper))
     addLine(lines, 0, ("local %s_DROPPED = 0"):format(upper))
+    if prefix == "Unreliable" and maxPassArgs > 0 then
+        addLine(lines, 0, "local UNRELIABLE_PASS_BYTES = 0")
+        -- shortcut: a table's size is unknown, so it travels in its own packet; measure it if that costs too many calls.
+        local passBytesSource = [[
+-- Passthrough values travel beside the buffer but count toward Roblox's unreliable size limit.
+local function PassBytes(value)
+    if value == nil then return 1 end
+    local kind = typeof(value)
+    if kind == "Instance" then return 8 end
+    if kind == "number" then return 9 end
+    if kind == "boolean" then return 2 end
+    if kind == "string" then return #value + 5 end
+    if kind == "buffer" then return len(value) + 6 end
+    if kind == "table" then return 1000 end
+    return 24
+end]]
+        for _, line in string.split(passBytesSource, "\n") do lines[#lines + 1] = line end
+    end
     if maxPassArgs > 0 then
         addLine(lines, 0, ("local %s_QUEUE_PASS_COUNT = table.create(DEFAULT_BATCH_CAPACITY, 0)"):format(upper))
         for passIndex = 1, maxPassArgs do
@@ -293,10 +296,20 @@ local function FlushPREFIX()
     for _, line in string.split(flushSource, "\n") do
         lines[#lines + 1] = line
     end
+    -- Reset before sending: if the remote call throws, the batch must not be resent without its passthrough values.
+    if maxPassArgs > 0 then
+        addLine(lines, 1, ("local messageCount = %s_QUEUE_SIZE"):format(upper))
+    end
+    addLine(lines, 1, ("%s_CURSOR = 0"):format(upper))
+    addLine(lines, 1, ("%s_QUEUE_SIZE = 0"):format(upper))
+    if prefix == "Unreliable" and maxPassArgs > 0 then
+        addLine(lines, 1, "UNRELIABLE_PASS_BYTES = 0")
+    end
+    addLine(lines, 1, ("table.clear(%s_ENDS)"):format(upper))
+    addLine(lines, 1, ("table.clear(%s_IDS)"):format(upper))
     if maxPassArgs == 0 then
         addLine(lines, 1, ("%s:%s(payloadToSend)"):format(remoteVar, fireMethod))
     else
-        addLine(lines, 1, ("local messageCount = %s_QUEUE_SIZE"):format(upper))
         addLine(lines, 1, "local passCountList = table.create(messageCount, 0)")
         addLine(lines, 1, "for index = 1, messageCount do")
         addLine(lines, 2, ("passCountList[index] = %s_QUEUE_PASS_COUNT[index]"):format(upper))
@@ -307,8 +320,11 @@ local function FlushPREFIX()
         for passIndex = 1, maxPassArgs do
             local passListName = ("passList_%d"):format(passIndex)
             passValueLists[#passValueLists + 1] = passListName
-            addLine(lines, 1, ("local %s = table.create(messageCount)"):format(passListName))
-            addLine(lines, 1, "for index = 1, messageCount do")
+            -- Remotes cut lists at their # length, which is only reliable when the last slot holds a value.
+            addLine(lines, 1, ("local %s_size = messageCount"):format(passListName))
+            addLine(lines, 1, ("while %s_size > 0 and %s_QUEUE_PASS_%d[%s_size] == nil do %s_size -= 1 end"):format(passListName, upper, passIndex, passListName, passListName))
+            addLine(lines, 1, ("local %s = table.create(%s_size)"):format(passListName, passListName))
+            addLine(lines, 1, ("for index = 1, %s_size do"):format(passListName))
             addLine(lines, 2, ("%s[index] = %s_QUEUE_PASS_%d[index]"):format(passListName, upper, passIndex))
             addLine(lines, 2, ("%s_QUEUE_PASS_%d[index] = nil"):format(upper, passIndex))
             addLine(lines, 1, "end")
@@ -321,11 +337,131 @@ local function FlushPREFIX()
         addLine(lines, 1, ("%s:%s(%s)"):format(remoteVar, fireMethod, join(callArgs)))
     end
 
-    addLine(lines, 1, ("%s_CURSOR = 0"):format(upper))
-    addLine(lines, 1, ("%s_QUEUE_SIZE = 0"):format(upper))
-    addLine(lines, 1, ("table.clear(%s_ENDS)"):format(upper))
-    addLine(lines, 1, ("table.clear(%s_IDS)"):format(upper))
     addLine(lines, 0, "end")
+    addLine(lines, 0, "")
+end
+
+local function emitTargetQueue(lines: { string }, name: string, byteLimit: string, maxPassArgs: number, messageIdWidth: WidthInfo, compressed: boolean)
+    -- A record is { payload, id, passCount, pass1, ... }; FireList and FireExcept share one between recipients.
+    local source = [=[
+local UPPER_TARGETS = {}
+local UPPER_TARGET_IDS = {}
+local UPPER_TARGET_COUNT = 0
+local UPPER_TARGET_ARENA = create(DEFAULT_ARENA_CAPACITY)
+COMPRESSION_DECL
+local function FlushNAMETargets()
+    if next(UPPER_TARGET_IDS) == nil then return end
+    local pending = UPPER_TARGETS
+    UPPER_TARGETS, UPPER_TARGET_COUNT = {}, 0
+    table.clear(UPPER_TARGET_IDS)
+    for player, queue in pending do
+        local total = #queue
+        local first = 1
+        while first <= total do
+            local last = first
+            local bytes = RECORD_BYTES(first)
+            while last < total and last - first + 1 < MAX_BATCH_MESSAGES do
+                local nextBytes = bytes + RECORD_BYTES(last + 1)
+                if nextBytes > BYTE_LIMIT then break end
+                bytes = nextBytes
+                last += 1
+            end
+            if bytes > len(UPPER_TARGET_ARENA) then
+                UPPER_TARGET_ARENA = create(math.max(bytes, len(UPPER_TARGET_ARENA) * 2))
+            end
+            local arena = UPPER_TARGET_ARENA
+            local offset = 0
+            local index = first
+            COMPRESSION_STATE
+            while index <= last do
+                local id = queue[index][2]
+                local runEnd = index
+                while runEnd < last and queue[runEnd + 1][2] == id do runEnd += 1 end
+                local count = runEnd - index + 1
+                local grouped = count * ID_BYTES > 2 * ID_BYTES + VarUIntSize(count)
+                if grouped then
+                    WRITER(arena, offset, SEGMENT_MARKER_ID)
+                    WRITER(arena, offset + ID_BYTES, id)
+                    offset = WriteVarUInt(arena, offset + 2 * ID_BYTES, count)
+                end
+                for recordIndex = index, runEnd do
+                    if not grouped then
+                        WRITER(arena, offset, id)
+                        offset += ID_BYTES
+                    end
+                    local body, bodyStart = queue[recordIndex][1], ID_BYTES
+                    COMPRESSION_BODY
+                    local bodyBytes = len(body) - bodyStart
+                    copy(arena, offset, body, bodyStart, bodyBytes)
+                    offset += bodyBytes
+                end
+                index = runEnd + 1
+            end
+            local payload = create(offset)
+            copy(payload, 0, arena, 0, offset)
+            PASS_LISTS
+            local ok, failure = pcall(NAME.FireClient, NAME, player, payloadPASS_ARGS)
+            if ok then
+                COMPRESSION_COMMIT
+            else
+                UPPER_DROPPED += last - first + 1
+                ReportError(failure)
+            end
+            first = last + 1
+        end
+    end
+end
+local function QueueNAMETarget(player, record)
+    local queue = UPPER_TARGETS[player]
+    if queue == nil then queue = {}; UPPER_TARGETS[player] = queue end
+    queue[#queue + 1] = record
+    UPPER_TARGET_IDS[record[2]] = true
+    UPPER_TARGET_COUNT += 1
+end
+Players.PlayerRemoving:Connect(function(player)
+    local queue = UPPER_TARGETS[player]
+    if queue then UPPER_TARGET_COUNT -= #queue; UPPER_TARGETS[player] = nil end
+    COMPRESSION_REMOVE
+end)
+]=]
+    local passLists, passArgs = "", ""
+    if maxPassArgs > 0 then
+        -- Field 3 is the pass count and the values follow it.
+        for field = 3, maxPassArgs + 3 do
+            passLists ..= string.gsub([[local listEndFIELD = last
+            while listEndFIELD >= first and queue[listEndFIELD][FIELD] == nil do listEndFIELD -= 1 end
+            local listFIELD = table.create(listEndFIELD - first + 1)
+            for slot = first, listEndFIELD do listFIELD[slot - first + 1] = queue[slot][FIELD] end
+            ]], "FIELD", tostring(field))
+            passArgs ..= (", list%d"):format(field)
+        end
+    end
+    local recordBytes = "len(queue[%1][1])"
+    if compressed then recordBytes ..= " + (CompressionWidths[queue[%1][2]] ~= nil and 1 or 0)" end
+    if name == "Unreliable" and maxPassArgs > 0 then
+        recordBytes ..= " + PassBytes(queue[%1][3])"
+        for passIndex = 1, maxPassArgs do recordBytes ..= (" + PassBytes(queue[%%1][%d])"):format(passIndex + 3) end
+    end
+    source = string.gsub(source, "RECORD_BYTES%((.-)%)", recordBytes)
+    source = string.gsub(source, "PASS_LISTS", passLists)
+    source = string.gsub(source, "PASS_ARGS", passArgs)
+    source = string.gsub(source, "COMPRESSION_DECL", compressed and 'local TargetCompression = setmetatable({}, { __mode = "k" })' or "")
+    source = string.gsub(source, "COMPRESSION_STATE", compressed and "local nextState = __nr_cloneCompressionState(TargetCompression[player])" or "")
+    source = string.gsub(source, "COMPRESSION_BODY", compressed and [[local widths = CompressionWidths[id]
+                    if widths ~= nil then
+                        body, nextState = __nr_compress(nextState, id, body, widths or nil, ID_BYTES)
+                        bodyStart = 0
+                    end]] or "")
+    source = string.gsub(source, "COMPRESSION_COMMIT", compressed and "TargetCompression[player] = nextState" or "")
+    source = string.gsub(source, "COMPRESSION_REMOVE", compressed and "TargetCompression[player] = nil" or "")
+    source = string.gsub(source, "BYTE_LIMIT", byteLimit)
+    source = string.gsub(source, "ID_BYTES", tostring(messageIdWidth.bytes))
+    source = string.gsub(source, "WRITER", messageIdWidth.writer)
+    source = string.gsub(source, "UPPER", string.upper(name))
+    source = string.gsub(source, "NAME", name)
+    for _, line in string.split(source, "\n") do
+        if string.find(line, "%S") then lines[#lines + 1] = line end
+    end
     addLine(lines, 0, "")
 end
 
@@ -873,8 +1009,6 @@ local function generateRuntime(schema: Analyzer.AnalyzedSchema, isServer: boolea
     addLine(lines, 0, ("local MAX_FUNCTION_ID = %d"):format(maxFunctionId))
     addLine(lines, 0, "local RELIABLE_DISPATCH = table.create(MAX_RELIABLE_ID)")
     addLine(lines, 0, "local UNRELIABLE_DISPATCH = table.create(MAX_UNRELIABLE_ID)")
-    addLine(lines, 0, "local RELIABLE_SKIP = table.create(MAX_RELIABLE_ID)")
-    addLine(lines, 0, "local UNRELIABLE_SKIP = table.create(MAX_UNRELIABLE_ID)")
     addLine(lines, 0, "local FUNCTION_DISPATCH = table.create(MAX_FUNCTION_ID)")
     addLine(lines, 0, "")
 
@@ -921,91 +1055,8 @@ local function generateRuntime(schema: Analyzer.AnalyzedSchema, isServer: boolea
 
 
     if isServer then
-        local targetedSource = [[
-local Targeted = {}
-local TargetedBytes = 0
-local TargetedCount = 0
-COMPRESSION_DECL
-local function FlushTargeted()
-    local pending = Targeted
-    Targeted = {}
-    TargetedBytes, TargetedCount = 0, 0
-    for player, queue in pending do
-        local records = {}
-        local outputBytes = 0
-        COMPRESSION_STATE
-        for index = 1, #queue do
-            local record = queue[index][1]
-            COMPRESSION_RECORD
-            records[index] = record
-            outputBytes += len(record)
-        end
-        local payload = create(outputBytes)
-        local offset = 0
-        local passCounts = {}
-        local passLists = table.create(MAX_PASS)
-        for passIndex = 1, MAX_PASS do passLists[passIndex] = {} end
-        for index = 1, #queue do
-            local message = queue[index]
-            local bytes = len(records[index])
-            copy(payload, offset, records[index], 0, bytes)
-            offset += bytes
-            passCounts[index] = message[2] and message[2][1] or 0
-            for passIndex = 1, MAX_PASS do
-                local values = message[passIndex + 2]
-                passLists[passIndex][index] = values and values[1]
-            end
-        end
-        local ok, failure
-        if MAX_PASS == 0 then
-            ok, failure = pcall(Reliable.FireClient, Reliable, player, payload)
-        else
-            ok, failure = pcall(Reliable.FireClient, Reliable, player, payload, passCounts, table.unpack(passLists, 1, MAX_PASS))
-        end
-        if ok then
-            COMPRESSION_COMMIT
-        else
-            RELIABLE_DROPPED += #queue
-            ReportError(failure)
-        end
-    end
-end
-local function QueueTarget(player, payload, ...)
-    FlushReliable()
-    local bytes = len(payload) COMPRESSION_RESERVE
-    if bytes > MaxBatchBytes then RELIABLE_DROPPED += 1; ReportError("NetRay outgoing message exceeds byte limit"); return false end
-    if TargetedBytes + bytes > MaxBatchBytes or TargetedCount >= MAX_BATCH_MESSAGES then FlushTargeted() end
-    local queue = Targeted[player]
-    if queue == nil then queue = { bytes = 0 }; Targeted[player] = queue end
-    queue[#queue + 1] = { payload, ... }
-    queue.bytes += bytes
-    TargetedBytes += bytes
-    TargetedCount += 1
-    return true
-end
-Players.PlayerRemoving:Connect(function(player)
-    local queue = Targeted[player]
-    if queue then TargetedBytes -= queue.bytes; TargetedCount -= #queue; Targeted[player] = nil end
-    COMPRESSION_REMOVE
-end)
-]]
-        targetedSource = string.gsub(targetedSource, "MAX_PASS", tostring(schema.maxPassArgs.reliable))
-        targetedSource = string.gsub(targetedSource, "COMPRESSION_DECL", hasCompression and 'local TargetCompression = setmetatable({}, { __mode = "k" })' or "")
-        targetedSource = string.gsub(targetedSource, "COMPRESSION_STATE", hasCompression and "local nextState = __nr_cloneCompressionState(TargetCompression[player])" or "")
-        targetedSource = string.gsub(targetedSource, "COMPRESSION_RECORD", hasCompression and ([[local id = %s(record, 0)
-            local widths = CompressionWidths[id]
-            if widths ~= nil then
-                local encoded
-                encoded, nextState = __nr_compress(nextState, id, record, widths or nil, %d)
-                local framed = create(%d + len(encoded))
-                %s(framed, 0, id)
-                copy(framed, %d, encoded, 0, len(encoded))
-                record = framed
-            end]]):format(reliableMessageIdWidth.reader, reliableMessageIdWidth.bytes, reliableMessageIdWidth.bytes, reliableMessageIdWidth.writer, reliableMessageIdWidth.bytes) or "")
-        targetedSource = string.gsub(targetedSource, "COMPRESSION_COMMIT", hasCompression and "TargetCompression[player] = nextState" or "")
-        targetedSource = string.gsub(targetedSource, "COMPRESSION_RESERVE", hasCompression and ("+ (CompressionWidths[%s(payload, 0)] ~= nil and 1 or 0)"):format(reliableMessageIdWidth.reader) or "")
-        targetedSource = string.gsub(targetedSource, "COMPRESSION_REMOVE", hasCompression and "TargetCompression[player] = nil" or "")
-        for _, line in string.split(targetedSource, "\n") do lines[#lines + 1] = line end
+        emitTargetQueue(lines, "Reliable", "MaxBatchBytes", schema.maxPassArgs.reliable, reliableMessageIdWidth, hasCompression)
+        emitTargetQueue(lines, "Unreliable", "MaxUnreliableBytes", schema.maxPassArgs.unreliable, unreliableMessageIdWidth, false)
     end
 
     for index = 1, #messages do
@@ -1057,7 +1108,7 @@ end)
             info.fullName,
             validateLevel,
             schema.structByName,
-            includeRequestEncode,
+            includeRequestEncode and (isServer or message.category == "function"), -- Client events encode inline in Fire.
             includeRequestDecode,
             decodeStructMode
         )
@@ -1098,7 +1149,7 @@ end)
             local serializedNames = paramNames(info.serializedParams)
             local passthroughNames = paramNames(info.passthroughParams)
             local queueUpper = message.category == "unreliable" and "UNRELIABLE" or "RELIABLE"
-            local targetCall = message.category == "unreliable" and "Unreliable:FireClient" or "QueueTarget"
+            local queueName = message.category == "unreliable" and "Unreliable" or "Reliable"
             local categoryMaxPass = schema.maxPassArgs[message.category]
             local eventCallbackType = callbackTypeName
             local usesCanonicalLayout = paramsHaveVariableLength(info.serializedParams, schema.structByName)
@@ -1161,11 +1212,8 @@ end)
                 addLine(lines, 0, "")
             end
 
-            if canEmitFire or (canEmitOn and (message.max ~= nil or (isServer and message.rate ~= nil))) then
+            if canEmitOn and (message.max ~= nil or requestNeedsPassValidation or (isServer and message.rate ~= nil and message.compression == nil)) then
                 emitSkipFunction(lines, skipName, info.serializedParams, info.fullName, validateLevel, schema.structByName)
-                local skipDispatchVar = message.category == "unreliable" and "UNRELIABLE_SKIP" or "RELIABLE_SKIP"
-                addLine(lines, 0, ("%s[%d] = %s"):format(skipDispatchVar, message.id, skipName))
-                addLine(lines, 0, "")
             end
 
             if canEmitFire then
@@ -1258,9 +1306,20 @@ end)
                 if message.max ~= nil then
                     addLine(lines, 1, ("if __nr_totalSize - %d > %d then %s_DROPPED += 1; ReportError(%q); return false end"):format(messageIdWidth.bytes, message.max, queueUpper, info.fullName .. " exceeds max body bytes"))
                 end
-                if isServer and message.category == "reliable" then addLine(lines, 1, "FlushTargeted()") end
+                if isServer then
+                    -- Targeted messages flush after broadcasts, so an earlier Fire of this event has to leave now.
+                    addLine(lines, 1, ("if %s_TARGET_IDS[%s] then Flush%s(); Flush%sTargets() end"):format(queueUpper, messageIdConst, queueName, queueName))
+                end
                 local batchReserve = hasCompression and not isServer and message.category == "reliable" and " + RELIABLE_QUEUE_SIZE + 1" or ""
-                addLine(lines, 1, ("if %s_QUEUE_SIZE >= MAX_BATCH_MESSAGES or %s_CURSOR + __nr_totalSize%s > %s then Flush%s() end"):format(queueUpper, queueUpper, batchReserve, byteLimit, message.category == "unreliable" and "Unreliable" or "Reliable"))
+                local countsPassBytes = message.category == "unreliable" and categoryMaxPass > 0
+                if countsPassBytes then
+                    -- 9 bytes for this message's pass count, 1 for each empty slot.
+                    local passBytes = { tostring(9 + categoryMaxPass - #passthroughNames) }
+                    for _, passName in passthroughNames do passBytes[#passBytes + 1] = ("PassBytes(%s)"):format(passName) end
+                    addLine(lines, 1, ("local __nr_passBytes = %s"):format(table.concat(passBytes, " + ")))
+                    batchReserve = " + UNRELIABLE_PASS_BYTES + __nr_passBytes"
+                end
+                addLine(lines, 1, ("if %s_QUEUE_SIZE >= MAX_BATCH_MESSAGES or %s_CURSOR + __nr_totalSize%s > %s then Flush%s() end"):format(queueUpper, queueUpper, batchReserve, byteLimit, queueName))
                 addLine(lines, 1, ("local __nr_base = %s_CURSOR"):format(queueUpper))
                 addLine(lines, 1, "local __nr_required = __nr_base + __nr_totalSize")
                 addLine(lines, 1, ("if __nr_required > %s_ARENA_CAPACITY then"):format(queueUpper))
@@ -1320,6 +1379,7 @@ end)
                 end
                 addLine(lines, 1, ("%s_CURSOR = __nr_required"):format(queueUpper))
                 addLine(lines, 1, ("%s_QUEUE_SIZE += 1"):format(queueUpper))
+                if countsPassBytes then addLine(lines, 1, "UNRELIABLE_PASS_BYTES += __nr_passBytes") end
                 addLine(lines, 1, ("%s_ENDS[%s_QUEUE_SIZE] = __nr_required"):format(queueUpper, queueUpper))
                 addLine(lines, 1, ("%s_IDS[%s_QUEUE_SIZE] = %s"):format(queueUpper, queueUpper, messageIdConst))
                 if categoryMaxPass > 0 then
@@ -1342,50 +1402,47 @@ end)
                 local fireExceptSignatureParts: { string } = { "excludedPlayer: Player" }
                 for paramIndex = 1, #message.params do
                     local param = message.params[paramIndex]
-                    local typedParam = ("%s: %s"):format(param.name, toLuauType(param.type))
+                    local typedParam = ("%s: %s"):format(Utilities.localParamName(param), toLuauType(param.type))
                     fireSignatureParts[#fireSignatureParts + 1] = typedParam
                     fireListSignatureParts[#fireListSignatureParts + 1] = typedParam
                     fireExceptSignatureParts[#fireExceptSignatureParts + 1] = typedParam
+                end
+
+                local function emitRecord()
+                    if requestNeedsPassValidation then
+                        addLine(
+                            lines,
+                            1,
+                            ("if not %s(%d%s%s) then"):format(
+                                requestPassValidator,
+                                #info.passthroughParams,
+                                #passthroughNames > 0 and ", " or "",
+                                join(passthroughNames)
+                            )
+                        )
+                        emitError(lines, 2, validateLevel, info.fullName .. " passthrough arguments are invalid", "ERR_PASS")
+                        addLine(lines, 1, "end")
+                    end
+                    addLine(lines, 1, ("local __nr_payload = %s(%s)"):format(encodeRequestName, join(serializedNames)))
+                    local targetLimit = message.category == "unreliable" and "MaxUnreliableBytes" or (message.compression ~= nil and "(MaxBatchBytes - 1)" or "MaxBatchBytes")
+                    addLine(lines, 1, ("if len(__nr_payload) > %s then %s_DROPPED += 1; ReportError(\"NetRay outgoing message exceeds byte limit\"); return false end"):format(targetLimit, queueUpper))
+                    if message.max ~= nil then
+                        addLine(lines, 1, ("if len(__nr_payload) - %d > %d then %s_DROPPED += 1; return false end"):format(messageIdWidth.bytes, message.max, queueUpper))
+                    end
+                    local record = { "__nr_payload", messageIdConst }
+                    if categoryMaxPass > 0 then
+                        record[#record + 1] = tostring(#info.passthroughParams)
+                        table.move(passthroughNames, 1, #passthroughNames, #record + 1, record)
+                    end
+                    addLine(lines, 1, ("local __nr_record = { %s }"):format(join(record)))
                 end
 
                 addLine(lines, 0, ("function %s.Fire(%s): boolean"):format(symbol, join(fireSignatureParts)))
                 addLine(lines, 1, "if typeof(player) ~= \"Instance\" or not player:IsA(\"Player\") then")
                 emitError(lines, 2, validateLevel, info.fullName .. " Fire requires Player", "ERR_TYPE")
                 addLine(lines, 1, "end")
-                if requestNeedsPassValidation then
-                    addLine(
-                        lines,
-                        1,
-                        ("if not %s(%d%s%s) then"):format(
-                            requestPassValidator,
-                            #info.passthroughParams,
-                            #passthroughNames > 0 and ", " or "",
-                            join(passthroughNames)
-                        )
-                    )
-                    emitError(lines, 2, validateLevel, info.fullName .. " passthrough arguments are invalid", "ERR_PASS")
-                    addLine(lines, 1, "end")
-                end
-                addLine(lines, 1, ("local __nr_payload = %s(%s)"):format(encodeRequestName, join(serializedNames)))
-                local targetLimit = message.category == "unreliable" and "MaxUnreliableBytes" or (message.compression ~= nil and "(MaxBatchBytes - 1)" or "MaxBatchBytes")
-                addLine(lines, 1, ("if len(__nr_payload) > %s then %s_DROPPED += 1; return false end"):format(targetLimit, queueUpper))
-                if message.max ~= nil then
-                    addLine(lines, 1, ("if len(__nr_payload) - %d > %d then %s_DROPPED += 1; return false end"):format(messageIdWidth.bytes, message.max, queueUpper))
-                end
-                if categoryMaxPass > 0 then
-                    addLine(lines, 1, ("local __nr_passCountList = table.create(1, %d)"):format(#info.passthroughParams))
-                    local firePassArgs: { string } = { "player", "__nr_payload", "__nr_passCountList" }
-                    for passIndex = 1, categoryMaxPass do
-                        local passListName = ("__nr_passList_%d"):format(passIndex)
-                        local passValueExpr = passIndex <= #passthroughNames and passthroughNames[passIndex] or "nil"
-                        addLine(lines, 1, ("local %s = table.create(1)"):format(passListName))
-                        addLine(lines, 1, ("%s[1] = %s"):format(passListName, passValueExpr))
-                        firePassArgs[#firePassArgs + 1] = passListName
-                    end
-                    addLine(lines, 1, ("%s(%s)"):format(targetCall, join(firePassArgs)))
-                else
-                    addLine(lines, 1, ("%s(player, __nr_payload)"):format(targetCall))
-                end
+                emitRecord()
+                addLine(lines, 1, ("Queue%sTarget(player, __nr_record)"):format(queueName))
                 addLine(lines, 1, "return true")
                 addLine(lines, 0, "end")
                 addLine(lines, 0, "")
@@ -1394,52 +1451,14 @@ end)
                 addLine(lines, 1, "if type(players) ~= \"table\" then")
                 emitError(lines, 2, validateLevel, info.fullName .. " FireList requires {Player}", "ERR_TYPE")
                 addLine(lines, 1, "end")
-                if requestNeedsPassValidation then
-                    addLine(
-                        lines,
-                        1,
-                        ("if not %s(%d%s%s) then"):format(
-                            requestPassValidator,
-                            #info.passthroughParams,
-                            #passthroughNames > 0 and ", " or "",
-                            join(passthroughNames)
-                        )
-                    )
-                    emitError(lines, 2, validateLevel, info.fullName .. " passthrough arguments are invalid", "ERR_PASS")
-                    addLine(lines, 1, "end")
-                end
-                addLine(lines, 1, ("local __nr_payload = %s(%s)"):format(encodeRequestName, join(serializedNames)))
-                local targetLimit = message.category == "unreliable" and "MaxUnreliableBytes" or (message.compression ~= nil and "(MaxBatchBytes - 1)" or "MaxBatchBytes")
-                addLine(lines, 1, ("if len(__nr_payload) > %s then %s_DROPPED += 1; return false end"):format(targetLimit, queueUpper))
-                if message.max ~= nil then
-                    addLine(lines, 1, ("if len(__nr_payload) - %d > %d then %s_DROPPED += 1; return false end"):format(messageIdWidth.bytes, message.max, queueUpper))
-                end
-                if categoryMaxPass > 0 then
-                    addLine(lines, 1, ("local __nr_passCountList = table.create(1, %d)"):format(#info.passthroughParams))
-                    local fireListPassArgs: { string } = { "__nr_target", "__nr_payload", "__nr_passCountList" }
-                    for passIndex = 1, categoryMaxPass do
-                        local passListName = ("__nr_passList_%d"):format(passIndex)
-                        local passValueExpr = passIndex <= #passthroughNames and passthroughNames[passIndex] or "nil"
-                        addLine(lines, 1, ("local %s = table.create(1)"):format(passListName))
-                        addLine(lines, 1, ("%s[1] = %s"):format(passListName, passValueExpr))
-                        fireListPassArgs[#fireListPassArgs + 1] = passListName
-                    end
-                    addLine(lines, 1, "for __nr_index = 1, #players do")
-                    addLine(lines, 2, "local __nr_target = players[__nr_index]")
-                    addLine(lines, 2, "if typeof(__nr_target) ~= \"Instance\" or not __nr_target:IsA(\"Player\") then")
-                    emitError(lines, 3, validateLevel, info.fullName .. " FireList requires Player values", "ERR_TYPE")
-                    addLine(lines, 2, "end")
-                    addLine(lines, 2, ("%s(%s)"):format(targetCall, join(fireListPassArgs)))
-                    addLine(lines, 1, "end")
-                else
-                    addLine(lines, 1, "for __nr_index = 1, #players do")
-                    addLine(lines, 2, "local __nr_target = players[__nr_index]")
-                    addLine(lines, 2, "if typeof(__nr_target) ~= \"Instance\" or not __nr_target:IsA(\"Player\") then")
-                    emitError(lines, 3, validateLevel, info.fullName .. " FireList requires Player values", "ERR_TYPE")
-                    addLine(lines, 2, "end")
-                    addLine(lines, 2, ("%s(__nr_target, __nr_payload)"):format(targetCall))
-                    addLine(lines, 1, "end")
-                end
+                emitRecord()
+                addLine(lines, 1, "for __nr_index = 1, #players do")
+                addLine(lines, 2, "local __nr_target = players[__nr_index]")
+                addLine(lines, 2, "if typeof(__nr_target) ~= \"Instance\" or not __nr_target:IsA(\"Player\") then")
+                emitError(lines, 3, validateLevel, info.fullName .. " FireList requires Player values", "ERR_TYPE")
+                addLine(lines, 2, "end")
+                addLine(lines, 2, ("Queue%sTarget(__nr_target, __nr_record)"):format(queueName))
+                addLine(lines, 1, "end")
                 addLine(lines, 1, "return true")
                 addLine(lines, 0, "end")
                 addLine(lines, 0, "")
@@ -1448,51 +1467,12 @@ end)
                 addLine(lines, 1, "if typeof(excludedPlayer) ~= \"Instance\" or not excludedPlayer:IsA(\"Player\") then")
                 emitError(lines, 2, validateLevel, info.fullName .. " FireExcept requires Player", "ERR_TYPE")
                 addLine(lines, 1, "end")
-                if requestNeedsPassValidation then
-                    addLine(
-                        lines,
-                        1,
-                        ("if not %s(%d%s%s) then"):format(
-                            requestPassValidator,
-                            #info.passthroughParams,
-                            #passthroughNames > 0 and ", " or "",
-                            join(passthroughNames)
-                        )
-                    )
-                    emitError(lines, 2, validateLevel, info.fullName .. " passthrough arguments are invalid", "ERR_PASS")
-                    addLine(lines, 1, "end")
-                end
-                addLine(lines, 1, ("local __nr_payload = %s(%s)"):format(encodeRequestName, join(serializedNames)))
-                local targetLimit = message.category == "unreliable" and "MaxUnreliableBytes" or (message.compression ~= nil and "(MaxBatchBytes - 1)" or "MaxBatchBytes")
-                addLine(lines, 1, ("if len(__nr_payload) > %s then %s_DROPPED += 1; return false end"):format(targetLimit, queueUpper))
-                if message.max ~= nil then
-                    addLine(lines, 1, ("if len(__nr_payload) - %d > %d then %s_DROPPED += 1; return false end"):format(messageIdWidth.bytes, message.max, queueUpper))
-                end
-                addLine(lines, 1, "local __nr_players = Players:GetPlayers()")
-                if categoryMaxPass > 0 then
-                    addLine(lines, 1, ("local __nr_passCountList = table.create(1, %d)"):format(#info.passthroughParams))
-                    local fireExceptPassArgs: { string } = { "__nr_target", "__nr_payload", "__nr_passCountList" }
-                    for passIndex = 1, categoryMaxPass do
-                        local passListName = ("__nr_passList_%d"):format(passIndex)
-                        local passValueExpr = passIndex <= #passthroughNames and passthroughNames[passIndex] or "nil"
-                        addLine(lines, 1, ("local %s = table.create(1)"):format(passListName))
-                        addLine(lines, 1, ("%s[1] = %s"):format(passListName, passValueExpr))
-                        fireExceptPassArgs[#fireExceptPassArgs + 1] = passListName
-                    end
-                    addLine(lines, 1, "for __nr_index = 1, #__nr_players do")
-                    addLine(lines, 2, "local __nr_target = __nr_players[__nr_index]")
-                    addLine(lines, 2, "if __nr_target ~= excludedPlayer then")
-                    addLine(lines, 3, ("%s(%s)"):format(targetCall, join(fireExceptPassArgs)))
-                    addLine(lines, 2, "end")
-                    addLine(lines, 1, "end")
-                else
-                    addLine(lines, 1, "for __nr_index = 1, #__nr_players do")
-                    addLine(lines, 2, "local __nr_target = __nr_players[__nr_index]")
-                    addLine(lines, 2, "if __nr_target ~= excludedPlayer then")
-                    addLine(lines, 3, ("%s(__nr_target, __nr_payload)"):format(targetCall))
-                    addLine(lines, 2, "end")
-                    addLine(lines, 1, "end")
-                end
+                emitRecord()
+                addLine(lines, 1, "for _, __nr_target in Players:GetPlayers() do")
+                addLine(lines, 2, "if __nr_target ~= excludedPlayer then")
+                addLine(lines, 3, ("Queue%sTarget(__nr_target, __nr_record)"):format(queueName))
+                addLine(lines, 2, "end")
+                addLine(lines, 1, "end")
                 addLine(lines, 1, "return true")
                 addLine(lines, 0, "end")
                 addLine(lines, 0, "")
@@ -1612,7 +1592,7 @@ end)
                         passVarsForValidation[#passVarsForValidation + 1] = ("pass%d"):format(passIndex)
                     end
                     addLine(lines, 1, ("if not %s(%s) then"):format(requestPassValidator, join(passVarsForValidation)))
-                    addLine(lines, 2, "return payloadLength")
+                    addLine(lines, 2, ("return %s(payload, payloadLength, offset%s)"):format(skipName, decodeBudgetArg))
                     addLine(lines, 1, "end")
                 end
 
@@ -1742,7 +1722,7 @@ end)
             end
             for indexParam = 1, #message.params do
                 local param = message.params[indexParam]
-                callSignature[#callSignature + 1] = ("%s: %s"):format(param.name, toLuauType(param.type))
+                callSignature[#callSignature + 1] = ("%s: %s"):format(Utilities.localParamName(param), toLuauType(param.type))
             end
             addLine(lines, 0, ("function %s.Call(%s): %s"):format(symbol, join(callSignature), functionReturnType))
             if isServer then
@@ -1977,8 +1957,9 @@ end)
 
     addLine(lines, 0, "local function StepReplication()")
     addLine(lines, 1, "FlushReliable()")
-    if isServer then addLine(lines, 1, "FlushTargeted()") end
+    if isServer then addLine(lines, 1, "FlushReliableTargets()") end
     addLine(lines, 1, "FlushUnreliable()")
+    if isServer then addLine(lines, 1, "FlushUnreliableTargets()") end
     addLine(lines, 0, "end")
     addLine(lines, 0, "")
     addLine(lines, 0, "RunService.Heartbeat:Connect(StepReplication)")
@@ -2007,8 +1988,8 @@ end)
     addLine(lines, 0, "local Stats: NetStats = {")
     addLine(lines, 1, "GetReliableDropped = function() return RELIABLE_DROPPED end,")
     addLine(lines, 1, "GetUnreliableDropped = function() return UNRELIABLE_DROPPED end,")
-    addLine(lines, 1, "GetReliableQueueSize = function() return RELIABLE_QUEUE_SIZE" .. (isServer and " + TargetedCount" or "") .. " end,")
-    addLine(lines, 1, "GetUnreliableQueueSize = function() return UNRELIABLE_QUEUE_SIZE end,")
+    addLine(lines, 1, "GetReliableQueueSize = function() return RELIABLE_QUEUE_SIZE" .. (isServer and " + RELIABLE_TARGET_COUNT" or "") .. " end,")
+    addLine(lines, 1, "GetUnreliableQueueSize = function() return UNRELIABLE_QUEUE_SIZE" .. (isServer and " + UNRELIABLE_TARGET_COUNT" or "") .. " end,")
     addLine(lines, 0, "}")
     addLine(lines, 0, "")
 
@@ -2034,11 +2015,6 @@ local function generateClient(schema: Analyzer.AnalyzedSchema): string
     return generateRuntime(schema, false)
 end
 return {
-    emitQueue = emitQueue,
-    emitEventListener = emitEventListener,
-    emitFunctionInvoke = emitFunctionInvoke,
-    emitCommonRuntimePreamble = emitCommonRuntimePreamble,
-    generateRuntime = generateRuntime,
     generateServer = generateServer,
     generateClient = generateClient,
 }

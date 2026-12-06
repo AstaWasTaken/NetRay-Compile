@@ -145,6 +145,14 @@ local function parse(tokens: { Token }): Ast.Schema
         return name
     end
 
+    local function expectTypeDeclName(): string
+        local token = expect("identifier", nil)
+        if TYPE_ALIASES[string.lower(token.value)] ~= nil then
+            fail(("Type name '%s' is already a built-in type"):format(token.value), token)
+        end
+        return token.value
+    end
+
     local function normalizeReliability(name: string): string
         local alias = RELIABILITY_ALIASES[string.lower(name)]
         if alias ~= nil then
@@ -855,15 +863,15 @@ local function parse(tokens: { Token }): Ast.Schema
                 decls[#decls + 1] = parseFunction()
             elseif token.kind == "keyword" and token.value == "struct" then
                 expect("keyword", "struct")
-                local structName = expect("identifier", nil).value
+                local structName = expectTypeDeclName()
                 decls[#decls + 1] = parseStruct(structName)
             elseif token.kind == "keyword" and token.value == "enum" then
                 expect("keyword", "enum")
-                local enumName = expect("identifier", nil).value
+                local enumName = expectTypeDeclName()
                 decls[#decls + 1] = parseEnum(enumName)
             elseif token.kind == "keyword" and token.value == "set" then
                 expect("keyword", "set")
-                local setName = expect("identifier", nil).value
+                local setName = expectTypeDeclName()
                 decls[#decls + 1] = parseSet(setName)
             elseif token.kind == "keyword" and token.value == "scope" then
                 decls[#decls + 1] = parseScope()
@@ -898,15 +906,15 @@ local function parse(tokens: { Token }): Ast.Schema
             decls[#decls + 1] = parseScope()
         elseif token.kind == "keyword" and token.value == "struct" then
             expect("keyword", "struct")
-            local structName = expect("identifier", nil).value
+            local structName = expectTypeDeclName()
             decls[#decls + 1] = parseStruct(structName)
         elseif token.kind == "keyword" and token.value == "enum" then
             expect("keyword", "enum")
-            local enumName = expect("identifier", nil).value
+            local enumName = expectTypeDeclName()
             decls[#decls + 1] = parseEnum(enumName)
         elseif token.kind == "keyword" and token.value == "set" then
             expect("keyword", "set")
-            local setName = expect("identifier", nil).value
+            local setName = expectTypeDeclName()
             decls[#decls + 1] = parseSet(setName)
         elseif token.kind == "keyword" and token.value == "event" then
             decls[#decls + 1] = parseEvent()

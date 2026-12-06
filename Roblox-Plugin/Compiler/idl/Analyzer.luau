@@ -63,7 +63,8 @@ local CONTAINER_KINDS: { [string]: boolean } = {
 
 local LIMIT_DEFAULTS = {
     MaxBatchBytes = 0,
-    MaxBatchMessages = 0,
+    -- Bounds the receive loop: a run of zero-byte messages costs a sender nothing per repeat.
+    MaxBatchMessages = 65535,
     MaxDecodeWork = 0,
     ReceiveBytesPerSecond = 0,
     ReceiveByteBurst = 0,
@@ -71,9 +72,91 @@ local LIMIT_DEFAULTS = {
     ReceiveCallBurst = 0,
     ReceiveMessagesPerSecond = 0,
     ReceiveMessageBurst = 0,
-    MaxUnreliableBytes = 0,
+    -- Roblox drops unreliable payloads above roughly 900-1000 bytes.
+    MaxUnreliableBytes = 900,
     MaxPollingMessages = 0,
 }
+
+local OPTION_NAMES = { "Validate", "TypeBranding", "DecodeStruct", "remote_scope" }
+for name in LIMIT_DEFAULTS do
+    OPTION_NAMES[#OPTION_NAMES + 1] = name
+end
+table.sort(OPTION_NAMES)
+
+local LENGTH_KINDS: { [string]: boolean } = { string = true, buffer = true, array = true, fixedarray = true, map = true }
+
+-- Words Compiler.verifyForbidden rejects in generated code that can also appear inside an identifier.
+local BANNED_WORDS = { "coroutine" }
+
+local function editDistance(a: string, b: string): number
+    local row = {}
+    for column = 0, #b do
+        row[column] = column
+    end
+    for line = 1, #a do
+        local diagonal = row[0]
+        row[0] = line
+        for column = 1, #b do
+            local cost = if string.byte(a, line) == string.byte(b, column) then 0 else 1
+            local above = row[column]
+            row[column] = math.min(above + 1, row[column - 1] + 1, diagonal + cost)
+            diagonal = above
+        end
+    end
+    return row[#b]
+end
+
+local function checkOptionName(name: string)
+    local closest, closestDistance = nil, 4
+    for _, known in OPTION_NAMES do
+        local distance = editDistance(string.lower(name), string.lower(known))
+        if distance == 0 then
+            return
+        end
+        if distance < closestDistance then
+            closest, closestDistance = known, distance
+        end
+    end
+    error(("Unknown option '%s'.%s"):format(name, closest and (" Did you mean '%s'?"):format(closest) or ""), 0)
+end
+
+local function checkName(label: string, name: string)
+    for _, word in BANNED_WORDS do
+        if string.find(name, word, 1, true) then
+            error(("%s name '%s' contains the banned word '%s'. Please rename it."):format(label, name, word), 0)
+        end
+    end
+end
+
+local function checkNames(label: string, valueLabel: string, values: { string })
+    local seen: { [string]: boolean } = {}
+    for _, value in values do
+        checkName(valueLabel, value)
+        if seen[value] then
+            error(("%s has duplicate %s '%s'"):format(label, string.lower(valueLabel), value), 0)
+        end
+        seen[value] = true
+    end
+end
+
+local function checkRange(typeDef: Ast.Type, label: string)
+    local minimum, maximum = typeDef.min, typeDef.max
+    if minimum ~= nil and maximum ~= nil and minimum > maximum then
+        error(("%s has a reversed range (%s..%s)"):format(label, tostring(minimum), tostring(maximum)), 0)
+    end
+    local range = Ast.INTEGER_RANGES[typeDef.kind]
+    for _, bound in { minimum, maximum } do
+        if (range ~= nil or LENGTH_KINDS[typeDef.kind]) and bound % 1 ~= 0 then
+            error(("%s needs whole-number limits (got %s)"):format(label, tostring(bound)), 0)
+        end
+        if range ~= nil and (bound < range.min or bound > range.max) then
+            error(("%s limit %s does not fit in %s (%d..%d)"):format(label, tostring(bound), typeDef.kind, range.min, range.max), 0)
+        end
+        if LENGTH_KINDS[typeDef.kind] and bound < 0 then
+            error(("%s length cannot be negative (%s)"):format(label, tostring(bound)), 0)
+        end
+    end
+end
 
 local function validateLimit(name: string, value: number, integer: boolean)
     if not (value > 0 and value <= 2147483647) or (integer and value % 1 ~= 0) then
@@ -85,6 +168,7 @@ local function resolveLimits(options: { Ast.Option }): { [string]: number }
     local limits = table.clone(LIMIT_DEFAULTS)
     local seen: { [string]: boolean } = {}
     for _, option in options do
+        checkOptionName(option.name)
         local key = string.lower(option.name)
         if seen[key] then
             error(("Duplicate option '%s'"):format(option.name))
@@ -100,6 +184,9 @@ local function resolveLimits(options: { Ast.Option }): { [string]: number }
                 limits[name] = value
             end
         end
+    end
+    if limits.MaxBatchBytes > 0 and not seen.maxunreliablebytes then
+        limits.MaxUnreliableBytes = math.min(limits.MaxUnreliableBytes, limits.MaxBatchBytes)
     end
     if limits.MaxUnreliableBytes > 1000 then
         error("MaxUnreliableBytes cannot exceed 1000")
@@ -255,6 +342,97 @@ local function analyze(schema: Ast.Schema, remoteScope: string): AnalyzedSchema
 
     collectDecls(schema.declarations)
 
+    -- "active" while a named type is being walked, "done" once its contents are checked.
+    local typeStates: { [string]: string } = {}
+    local checkType: (Ast.Type, string) -> ()
+
+    local function checkFields(fields: { Ast.Param }, label: string)
+        local names: { string } = {}
+        for index, field in fields do
+            names[index] = field.name
+            checkType(field.type, label .. "." .. field.name)
+        end
+        checkNames(label, "Field", names)
+    end
+
+    local function checkNamedType(name: string)
+        local struct, tagged = structByName[name], taggedEnumByName[name]
+        if (struct == nil and tagged == nil) or typeStates[name] == "done" then
+            return
+        end
+        if typeStates[name] == "active" then
+            error(("Type '%s' contains itself; recursive types are not supported"):format(name), 0)
+        end
+        typeStates[name] = "active"
+        if struct ~= nil then
+            checkFields(struct.fields, name)
+        else
+            local tag = tagged.tag or "Type"
+            local names: { string } = {}
+            for index, variant in tagged.variants or {} do
+                names[index] = variant.name
+                checkFields(variant.fields, name .. "." .. variant.name)
+                for _, field in variant.fields do
+                    if field.name == tag then
+                        error(("%s.%s field '%s' clashes with the enum's tag field"):format(name, variant.name, tag), 0)
+                    end
+                end
+            end
+            checkName("Tag", tag)
+            checkNames(name, "Variant", names)
+        end
+        typeStates[name] = "done"
+    end
+
+    function checkType(typeDef: Ast.Type, label: string)
+        checkRange(typeDef, label)
+        checkNamedType(typeDef.kind)
+        for _, child in { typeDef.value or false, typeDef.key or false } do
+            if type(child) == "table" then
+                checkType(child, label)
+            end
+        end
+        if typeDef.fields ~= nil then
+            checkFields(typeDef.fields, label)
+        end
+        if typeDef.values ~= nil then
+            checkNames(label, "Value", typeDef.values)
+        end
+    end
+
+    local function checkParams(params: { Ast.Param }, label: string)
+        for _, param in params do
+            checkName("Parameter", param.name)
+            checkType(param.type, label .. "." .. param.name)
+        end
+    end
+
+    local function checkDecls(decls: { Ast.Decl })
+        for _, item in decls do
+            local decl = item :: any
+            if decl.declarations then
+                checkName("Scope", decl.name)
+                checkDecls(decl.declarations)
+            elseif decl.reliability then
+                checkName("Event", decl.name)
+                checkParams(decl.params, decl.name)
+            elseif decl.returns then
+                checkName("Function", decl.name)
+                checkParams(decl.params, decl.name)
+                checkParams(decl.returns, decl.name)
+            else
+                checkName("Type", decl.name)
+                checkNamedType(decl.name)
+                if decl.values then
+                    checkNames(decl.name, "Value", decl.values)
+                end
+            end
+        end
+    end
+
+    checkName("Remote scope", remoteScope)
+    checkDecls(schema.declarations)
+
     local resolveType: (Ast.Type) -> Ast.Type
 
     local function resolveTaggedVariants(variants: { any }?): { any }?
@@ -386,36 +564,31 @@ local function analyze(schema: Ast.Schema, remoteScope: string): AnalyzedSchema
 
     resolveDecls(schema.declarations)
 
-    local function hasReference(typeDef: Ast.Type, seen: { [string]: boolean }): boolean
+    local function hasReference(typeDef: Ast.Type): boolean
         if typeDef.kind == "passthrough" then
             return true
         end
         local struct = structByName[typeDef.kind]
         if struct then
-            if seen[typeDef.kind] then
-                error("Event compression does not support recursive types")
-            end
-            seen[typeDef.kind] = true
             for _, field in struct.fields do
-                if hasReference(field.type, seen) then
+                if hasReference(field.type) then
                     return true
                 end
             end
-            seen[typeDef.kind] = nil
         end
         for _, child in { typeDef.value, typeDef.key } do
-            if type(child) == "table" and hasReference(child, seen) then
+            if type(child) == "table" and hasReference(child) then
                 return true
             end
         end
         for _, field in typeDef.fields or {} do
-            if hasReference(field.type, seen) then
+            if hasReference(field.type) then
                 return true
             end
         end
         for _, variant in typeDef.variants or {} do
             for _, field in variant.fields or {} do
-                if hasReference(field.type, seen) then
+                if hasReference(field.type) then
                     return true
                 end
             end
@@ -472,7 +645,7 @@ local function analyze(schema: Ast.Schema, remoteScope: string): AnalyzedSchema
                         error("Event compression requires a reliable event")
                     end
                     for _, param in eventDecl.params do
-                        if hasReference(param.type, {}) then
+                        if hasReference(param.type) then
                             error("Event compression does not support passthrough or instance references")
                         end
                     end

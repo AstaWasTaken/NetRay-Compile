@@ -77,85 +77,79 @@ for _, data in { "(f32, u8)", "string", "(optional u8, u8)", "(vector, u8)", "(b
     assert(not ok and (tostring(message):find("needs an integer", 1, true) or tostring(message):find("fixed serialized fields", 1, true)), data .. tostring(message))
 end
 
-local helpers = luau.load("local MaxBatchBytes = 16\n" .. Compression.source .. [[
-return { encode = __nr_compress, decode = __nr_decompress, commit = __nr_commitFull, new = __nr_newHistory }
-]])()
-local FIELDS = { 4, 4 }
-local function history(text)
-    return (helpers.commit(nil, 1, buffer.fromstring(text), 0, #text, false))
+-- Events 1 to 4 are two u32 values, then a u8 and a u16 after a key of 1, 2 or 4 bytes. Others use Repeat.
+local KEYS = { [2] = 1, [3] = 2, [4] = 4 }
+local helperLines = { "local MaxBatchBytes = 16" }
+Compression.emit(helperLines)
+Compression.emitEvent(helperLines, 1, { 4, 4 }, 0)
+for id, keyBytes in KEYS do Compression.emitEvent(helperLines, id, { keyBytes, 1, 2 }, keyBytes) end
+Compression.emitEvent(helperLines, 5, { 12, 3, 1, 1, 1, 1, 1, 1, 1 }, 0)
+helperLines[#helperLines + 1] = "return { encode = __nr_compress, decode = __nr_decompress, commit = __nr_commitFull, new = __nr_newHistory, events = CompressionEvents, baselineId = __nr_baselineId }"
+local helpers = luau.load(table.concat(helperLines, "\n"))()
+local function encode(state, id, text, stream)
+    local output = buffer.create(#text + 10)
+    local finish = helpers.encode(state, id, buffer.fromstring("ID" .. text), 2, #text, helpers.events[id] or false, output, 3, stream or 0)
+    return buffer.readstring(output, 3, finish - 3)
 end
-local body = buffer.fromstring("abcdWXYZ")
-local first, sentState = helpers.encode(helpers.new(), 1, body, FIELDS)
-assert(buffer.tostring(first) == "\3abcdWXYZ", "A new history must clear the receiver's")
-local receiveState = helpers.commit(history("old"), 1, first, 1, 9, true)
-local repeated, repeatState = helpers.encode(sentState, 1, body, nil)
-assert(buffer.tostring(repeated) == "\1" and repeatState == sentState)
-local repeatedBody, repeatedEnd = helpers.decode(receiveState, 1, repeated, 1, 0, nil)
-assert(buffer.tostring(repeatedBody) == "abcdWXYZ" and repeatedEnd == 1)
-local changed, changedState = helpers.encode(sentState, 1, buffer.fromstring("abcd1234"), FIELDS)
-assert(buffer.tostring(changed) == "\2\0021234" and buffer.tostring(changedState.values[1]) == "abcd1234")
-assert(not pcall(helpers.decode, receiveState, 1, changed, 5, 0, FIELDS))
-assert(buffer.tostring(receiveState.values[1]) == "abcdWXYZ", "A cut short record must not change the baseline")
-local changedBody, changedEnd = helpers.decode(receiveState, 1, changed, buffer.len(changed), 0, FIELDS)
-assert(buffer.tostring(changedBody) == "abcd1234" and changedEnd == 6)
-assert(receiveState.values[1] == changedBody, "Owned decoded body should become the baseline directly")
-assert(not pcall(helpers.decode, receiveState, 1, buffer.fromstring("\2\128"), 2, 0, FIELDS))
-local missing, missingEnd = helpers.decode(nil, 1, changed, 6, 0, FIELDS)
+local function decode(state, id, text)
+    local event = helpers.events[id] or false
+    local payload = buffer.fromstring(text)
+    local mode = buffer.readu8(payload, 0)
+    if mode == 1 or mode == 2 then
+        local body, finish = helpers.decode(state, id, payload, 0, event, mode)
+        return body and buffer.tostring(body), finish
+    end
+    local baselineId = if KEYS[id] then helpers.baselineId(id, payload, 1, KEYS[id]) else id
+    helpers.commit(state, baselineId, payload, 1, #text - 1, mode == 3)
+    return text:sub(2), #text
+end
+local sender, receiver = helpers.new(), helpers.new()
+assert(encode(sender, 1, "abcdWXYZ") == "\3abcdWXYZ", "A new history must clear the receiver's")
+helpers.commit(receiver, 9, buffer.fromstring("old"), 0, 3, false)
+decode(receiver, 1, "\3abcdWXYZ")
+assert(receiver.values[9] == nil and receiver.bytes == 8 and receiver.count == 1)
+for _, case in { { "abcdWXYZ", "\1" }, { "abcd1234", "\2\0021234" }, { "ABCD1234", "\2\1ABCD" }, { "abcdWXYZ", "\0abcdWXYZ" }, { "abcdWXYZ", "\1" } } do
+    local encoded = encode(sender, 1, case[1])
+    assert(encoded == case[2], "unexpected record for " .. case[1])
+    local body, finish = decode(receiver, 1, encoded)
+    assert(body == case[1] and finish == #encoded and buffer.tostring(sender.values[1]) == case[1])
+end
+assert(encode(sender, 1, "abcdWXYZ", 4) == "\5" and encode(helpers.new(), 1, "abcdWXYZ", 4) == "\7abcdWXYZ", "FireAll records must be marked")
+for _, malformed in { "\2", "\2\2", "\2\2123", "\2\128", "\2\4" } do assert(not pcall(decode, receiver, 1, malformed)) end
+assert(not pcall(decode, receiver, 9, "\2\0"), "Repeat events have no field records")
+local missing, missingEnd = decode(helpers.new(), 1, "\2\0021234")
 assert(missing == nil and missingEnd == 6, "A record without its baseline must still be skipped")
 
 -- Values that do not fit the budget start a new history or are sent without one.
-local _, fullState = helpers.encode(sentState, 2, body, nil)
-local reset, resetState = helpers.encode(fullState, 3, body, nil)
-assert(buffer.readu8(reset, 0) == 3 and resetState.bytes == 8 and resetState.values[1] == nil)
-local oversized, unchangedState = helpers.encode(resetState, 2, buffer.fromstring(string.rep("x", 17)), nil)
-assert(buffer.readu8(oversized, 0) == 0 and unchangedState == resetState)
-local emptyState = helpers.new()
-for id = 1, 4096 do
-    local encoded
-    encoded, emptyState = helpers.encode(emptyState, id, buffer.create(0), nil)
-    assert(buffer.readu8(encoded, 0) == if id == 1 then 3 else 0)
-end
-assert(emptyState.bytes == 0 and emptyState.count == 4096)
-local emptyReset, emptyResetState = helpers.encode(emptyState, 4097, buffer.create(0), nil)
-assert(buffer.readu8(emptyReset, 0) == 3 and emptyResetState.count == 1 and emptyResetState.values[1] == nil)
+encode(sender, 10, "abcdWXYZ")
+assert(encode(sender, 11, "abcdWXYZ") == "\3abcdWXYZ" and sender.bytes == 8 and sender.values[1] == nil)
+assert(encode(sender, 10, string.rep("x", 17)) == "\0" .. string.rep("x", 17) and sender.bytes == 8 and sender.count == 1)
+local full = helpers.new()
+for id = 10, 4105 do assert(encode(full, id, "") == if id == 10 then "\3" else "\0") end
+assert(full.bytes == 0 and full.count == 4096)
+assert(encode(full, 4106, "") == "\3" and full.count == 1 and full.values[10] == nil)
 
-local sliced, slicedState = helpers.encode(helpers.new(), 1, buffer.fromstring("IDabcdWXYZ"), FIELDS, 2)
-assert(buffer.tostring(sliced) == buffer.tostring(first) and buffer.tostring(slicedState.values[1]) == "abcdWXYZ")
-assert(buffer.tostring(helpers.encode(slicedState, 1, buffer.fromstring("IDabcdWXYZ"), nil, 2)) == "\1")
-assert(buffer.tostring(helpers.encode(slicedState, 1, buffer.fromstring("IDabcd1234"), FIELDS, 2)) == buffer.tostring(changed))
 for length = 1, 9 do
-    for offset = 0, length - 1 do
-        local original = string.rep("a", length)
-        assert(buffer.readu8(helpers.encode(history(original), 1, buffer.fromstring(original), nil), 0) == 1)
-        local modified = buffer.fromstring(original)
-        buffer.writeu8(modified, offset, 98)
-        assert(buffer.readu8(helpers.encode(history(original), 1, modified, nil), 0) == 0)
+    for offset = 1, length do
+        local state, original = helpers.new(), string.rep("a", length)
+        local modified = original:sub(1, offset - 1) .. "b" .. original:sub(offset + 1)
+        encode(state, 10, original)
+        assert(encode(state, 10, original) == "\1" and encode(state, 10, modified) == "\0" .. modified and encode(state, 10, modified) == "\1")
     end
 end
 
 -- Keyed events compare with the last value that had the same key, at every key size.
-for keyBytes, key in { [1] = "k", [2] = "kk", [4] = "kkkk" } do
-    local widths = { key = keyBytes, 1, 2 }
-    local other = string.rep("o", keyBytes)
-    local state, received = helpers.new(), nil
-    local function send(text)
-        local encoded
-        encoded, state = helpers.encode(state, 1, buffer.fromstring(text), widths)
-        return buffer.tostring(encoded)
-    end
-    for _, text in { key .. "abc", other .. "xyz" } do
-        local encoded = buffer.fromstring(send(text))
-        -- The runtime stores full records under the same ID that the decoder looks up.
-        for id, value in state.values do
-            if buffer.tostring(value) == text then received = helpers.commit(received, id, encoded, 1, buffer.len(encoded), buffer.readu8(encoded, 0) == 3) end
-        end
-    end
-    for _, case in { { key .. "abc", "\1" .. key }, { key .. "Abc", "\2" .. key .. "\1A" }, { other .. "xyz", "\1" .. other } } do
-        local encoded = send(case[1])
+for id, keyBytes in KEYS do
+    local key, other = string.rep("k", keyBytes), string.rep("o", keyBytes)
+    local from, to = helpers.new(), helpers.new()
+    for _, case in { { key .. "abc", "\3" .. key .. "abc" }, { other .. "xyz", "\0" .. other .. "xyz" }, { key .. "abc", "\1" .. key }, { key .. "Abc", "\2" .. key .. "\1A" }, { other .. "xyz", "\1" .. other } } do
+        local encoded = encode(from, id, case[1])
         assert(encoded == case[2], "key size " .. keyBytes)
-        for cut = 0, #encoded - 1 do assert(not pcall(helpers.decode, received, 1, buffer.fromstring(encoded), cut, 0, widths)) end
-        local decoded, finish = helpers.decode(received, 1, buffer.fromstring(encoded), #encoded, 0, widths)
-        assert(buffer.tostring(decoded) == case[1] and finish == #encoded)
+        if #encoded <= 3 + keyBytes then
+            for cut = 1, #encoded - 1 do assert(not pcall(decode, to, id, encoded:sub(1, cut)) or cut == 1 + keyBytes) end
+        end
+        local decoded, finish = decode(to, id, encoded)
+        assert(decoded == case[1] and finish == #encoded)
     end
 end
 print("PASS schema improvements")

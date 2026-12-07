@@ -168,6 +168,88 @@ local function limitLiteral(value)
     return value == 0 and "math.huge" or tostring(value)
 end
 
+-- Records are compressed straight into one reused buffer, then trimmed.
+local COMPRESSED_FLUSH = [[
+local UPPER_OUTPUT = create(DEFAULT_ARENA_CAPACITY)
+local function EncodePREFIX(history, stream)
+    local required = UPPER_CURSOR + UPPER_QUEUE_SIZE + MASK_BYTES
+    if required > len(UPPER_OUTPUT) then UPPER_OUTPUT = create(math.max(required, len(UPPER_OUTPUT) * 2)) end
+    local output = UPPER_OUTPUT
+    local offset, sourceOffset, index = 0, 0, 1
+    while index <= UPPER_QUEUE_SIZE do
+        local last = index
+        local messageId = UPPER_IDS[index]
+        while last < UPPER_QUEUE_SIZE and UPPER_IDS[last + 1] == messageId do last += 1 end
+        local count = last - index + 1
+        local event = CompressionEvents[messageId]
+        local grouped = count * ID_BYTES > 2 * ID_BYTES + VarUIntSize(count)
+        if grouped then
+            WRITER(output, offset, SEGMENT_MARKER_ID)
+            WRITER(output, offset + ID_BYTES, messageId)
+            offset = WriteVarUInt(output, offset + 2 * ID_BYTES, count)
+        end
+        for bodyIndex = index, last do
+            if not grouped then
+                WRITER(output, offset, messageId)
+                offset += ID_BYTES
+            end
+            local bodyStart = sourceOffset + ID_BYTES
+            sourceOffset = UPPER_ENDS[bodyIndex]
+            if event ~= nil then
+                offset = __nr_compress(history, messageId, UPPER_ARENA, bodyStart, sourceOffset - bodyStart, event, output, offset, stream)
+            else
+                copy(output, offset, UPPER_ARENA, bodyStart, sourceOffset - bodyStart)
+                offset += sourceOffset - bodyStart
+            end
+        end
+        index = last + 1
+    end
+    local payload = create(offset)
+    copy(payload, 0, output, 0, offset)
+    return payload
+end
+BROADCAST_STATE
+local function FlushPREFIX()
+    if UPPER_QUEUE_SIZE == 0 then return end
+]]
+
+local BROADCAST_STATE = [[
+-- FireAll keeps one history for every player in InSync, so they all get the same packet.
+-- Other players get full values until the history next restarts.
+local UPPER_COMPRESSED = false
+local BroadcastHistory = nil
+local InSync, InSyncCount = {}, 0
+local Joining = setmetatable({}, { __mode = "k" })
+local LastRestart = -math.huge
+local function LeaveBroadcast(player)
+    Joining[player] = nil
+    if InSync[player] then InSync[player] = nil; InSyncCount -= 1 end
+end
+]]
+
+local BROADCAST_HISTORY = [[
+    local players, history, payloadToSend, fullPayload
+    if UPPER_COMPRESSED then
+        UPPER_COMPRESSED = false
+        players = Players:GetPlayers()
+        -- Cleared until the send succeeds. Restarts are spaced out so one client cannot keep forcing full values.
+        history = BroadcastHistory or __nr_newHistory()
+        BroadcastHistory = nil
+        if next(Joining) ~= nil and os.clock() - LastRestart >= 5 then
+            LastRestart = os.clock()
+            history = __nr_newHistory()
+            for _, player in players do
+                if Joining[player] and ConnectedPlayers[player] then
+                    Joining[player] = nil
+                    InSync[player] = true
+                    InSyncCount += 1
+                end
+            end
+        end
+        if #players ~= InSyncCount then fullPayload = EncodePREFIX(__nr_newHistory(), 4) end
+    end
+    if fullPayload == nil or InSyncCount > 0 then payloadToSend = EncodePREFIX(history, 4) end]]
+
 local function emitQueue(
     lines: { string },
     prefix: string,
@@ -176,9 +258,10 @@ local function emitQueue(
     maxPassArgs: number,
     messageIdWidth: WidthInfo,
     _validateLevel: Analyzer.ValidateLevel,
-    compressOutgoing: boolean?
+    maskBytes: number? -- Set when this side sends compressed events: the most mask bytes one record needs.
 )
     local upper = string.upper(prefix)
+    local broadcasts = maskBytes ~= nil and fireMethod == "FireAllClients"
     addLine(lines, 0, ("local %s_ARENA_CAPACITY = 0"):format(upper))
     addLine(lines, 0, ("local %s_ARENA = create(%s_ARENA_CAPACITY)"):format(upper, upper))
     addLine(lines, 0, ("local %s_CURSOR = 0"):format(upper))
@@ -209,11 +292,10 @@ end]]
     end
     addLine(lines, 0, ("local %s_ENDS = {}"):format(upper))
     addLine(lines, 0, ("local %s_IDS = {}"):format(upper))
-    local flushSource = [[
+    local flushSource = if maskBytes ~= nil then COMPRESSED_FLUSH .. (if broadcasts then BROADCAST_HISTORY else "    local payloadToSend = EncodePREFIX(__nr_newHistory(), 0)") else [[
 local function FlushPREFIX()
     if UPPER_QUEUE_SIZE == 0 then return end
-    PREPARE_COMPRESSION
-    local outputSize = OUTPUT_SIZE
+    local outputSize = UPPER_CURSOR
     local index = 1
     while index <= UPPER_QUEUE_SIZE do
         local last = index
@@ -241,54 +323,21 @@ local function FlushPREFIX()
                 local bodyStart = sourceOffset + ID_BYTES
                 local bodyEnd = UPPER_ENDS[bodyIndex]
                 local bodySize = bodyEnd - bodyStart
-                COPY_BODY
+                copy(payloadToSend, outputOffset, UPPER_ARENA, bodyStart, bodySize)
+                outputOffset += bodySize
                 sourceOffset = bodyEnd
             end
         else
-            COPY_RUN
-        end
-        index = last + 1
-    end]]
-    flushSource = string.gsub(flushSource, "PREPARE_COMPRESSION", compressOutgoing and [[local compressedBodies = {}
-    -- Each client batch starts a new history so rejected batches cannot desynchronize later ones.
-    local nextState = __nr_newHistory()
-    local sourceOffset, compressedSize = 0, UPPER_CURSOR
-    for index = 1, UPPER_QUEUE_SIZE do
-        local id = UPPER_IDS[index]
-        local recordEnd = UPPER_ENDS[index]
-        local widths = CompressionWidths[id]
-        if widths ~= nil then
-            local body
-            body, nextState = __nr_compress(nextState, id, UPPER_ARENA, widths or nil, sourceOffset + ID_BYTES, recordEnd - sourceOffset - ID_BYTES)
-            compressedBodies[index] = body
-            compressedSize += len(body) - (recordEnd - sourceOffset - ID_BYTES)
-        end
-        sourceOffset = recordEnd
-    end]] or "")
-    flushSource = string.gsub(flushSource, "OUTPUT_SIZE", compressOutgoing and "compressedSize" or "UPPER_CURSOR")
-    local copyBody = compressOutgoing and [[local body = compressedBodies[bodyIndex]
-                if body then
-                    copy(payloadToSend, outputOffset, body)
-                    outputOffset += len(body)
-                else
-                    copy(payloadToSend, outputOffset, UPPER_ARENA, bodyStart, bodySize)
-                    outputOffset += bodySize
-                end]] or [[copy(payloadToSend, outputOffset, UPPER_ARENA, bodyStart, bodySize)
-                outputOffset += bodySize]]
-    flushSource = string.gsub(flushSource, "COPY_RUN", compressOutgoing and [[for bodyIndex = index, last do
-                WRITER(payloadToSend, outputOffset, messageId)
-                outputOffset += ID_BYTES
-                local bodyStart = sourceOffset + ID_BYTES
-                local bodyEnd = UPPER_ENDS[bodyIndex]
-                local bodySize = bodyEnd - bodyStart
-                COPY_BODY
-                sourceOffset = bodyEnd
-            end]] or [[local runEnd = UPPER_ENDS[last]
+            local runEnd = UPPER_ENDS[last]
             local runSize = runEnd - sourceOffset
             copy(payloadToSend, outputOffset, UPPER_ARENA, sourceOffset, runSize)
             outputOffset += runSize
-            sourceOffset = runEnd]])
-    flushSource = string.gsub(flushSource, "COPY_BODY", copyBody)
+            sourceOffset = runEnd
+        end
+        index = last + 1
+    end]]
+    flushSource = string.gsub(flushSource, "BROADCAST_STATE", if broadcasts then BROADCAST_STATE else "")
+    flushSource = string.gsub(flushSource, "MASK_BYTES", tostring(maskBytes))
     flushSource = string.gsub(flushSource, "UPPER", upper)
     flushSource = string.gsub(flushSource, "PREFIX", prefix)
     flushSource = string.gsub(flushSource, "WRITER", messageIdWidth.writer)
@@ -297,7 +346,7 @@ local function FlushPREFIX()
         lines[#lines + 1] = line
     end
     -- Reset before sending: if the remote call throws, the batch must not be resent without its passthrough values.
-    if maxPassArgs > 0 then
+    if maxPassArgs > 0 or broadcasts then
         addLine(lines, 1, ("local messageCount = %s_QUEUE_SIZE"):format(upper))
     end
     addLine(lines, 1, ("%s_CURSOR = 0"):format(upper))
@@ -307,10 +356,8 @@ local function FlushPREFIX()
     end
     addLine(lines, 1, ("table.clear(%s_ENDS)"):format(upper))
     addLine(lines, 1, ("table.clear(%s_IDS)"):format(upper))
-    if maxPassArgs == 0 then
-        addLine(lines, 1, ("%s:%s(payloadToSend)"):format(remoteVar, fireMethod))
-    else
-        local passValueLists: { string } = {}
+    local passValueLists: { string } = {}
+    if maxPassArgs > 0 then
         for passIndex = 1, maxPassArgs do
             local passListName = ("passList_%d"):format(passIndex)
             passValueLists[#passValueLists + 1] = passListName
@@ -324,18 +371,32 @@ local function FlushPREFIX()
             addLine(lines, 1, "end")
         end
 
-        local callArgs: { string } = { "payloadToSend" }
-        for passIndex = 1, #passValueLists do
-            callArgs[#callArgs + 1] = passValueLists[passIndex]
-        end
-        addLine(lines, 1, ("%s:%s(%s)"):format(remoteVar, fireMethod, join(callArgs)))
+    end
+    local passSuffix = if #passValueLists > 0 then ", " .. join(passValueLists) else ""
+    if broadcasts then
+        addLine(lines, 1, "if fullPayload ~= nil then")
+        addLine(lines, 2, "for _, player in players do")
+        addLine(lines, 3, ("local ok, failure = pcall(%s.FireClient, %s, player, InSync[player] and payloadToSend or fullPayload%s)"):format(remoteVar, remoteVar, passSuffix))
+        addLine(lines, 3, "if not ok then")
+        addLine(lines, 4, "if InSync[player] then LeaveBroadcast(player); Joining[player] = true end")
+        addLine(lines, 4, ("%s_DROPPED += messageCount"):format(upper))
+        addLine(lines, 4, "ReportError(failure)")
+        addLine(lines, 3, "end")
+        addLine(lines, 2, "end")
+        addLine(lines, 1, "else")
+        addLine(lines, 2, ("%s:%s(payloadToSend%s)"):format(remoteVar, fireMethod, passSuffix))
+        addLine(lines, 1, "end")
+        addLine(lines, 1, "if history ~= nil then BroadcastHistory = history end")
+    else
+        addLine(lines, 1, ("%s:%s(payloadToSend%s)"):format(remoteVar, fireMethod, passSuffix))
     end
 
     addLine(lines, 0, "end")
     addLine(lines, 0, "")
 end
 
-local function emitTargetQueue(lines: { string }, name: string, byteLimit: string, maxPassArgs: number, messageIdWidth: WidthInfo, compressed: boolean)
+local function emitTargetQueue(lines: { string }, name: string, byteLimit: string, maxPassArgs: number, messageIdWidth: WidthInfo, maskBytes: number?)
+    local compressed = maskBytes ~= nil
     -- A record is { payload, id, pass1, ... }; FireList and FireExcept share one between recipients.
     local source = [=[
 local UPPER_TARGETS = {}
@@ -360,8 +421,8 @@ local function FlushNAMETargets()
                 bytes = nextBytes
                 last += 1
             end
-            if bytes > len(UPPER_TARGET_ARENA) then
-                UPPER_TARGET_ARENA = create(math.max(bytes, len(UPPER_TARGET_ARENA) * 2))
+            if bytesSLACK > len(UPPER_TARGET_ARENA) then
+                UPPER_TARGET_ARENA = create(math.max(bytesSLACK, len(UPPER_TARGET_ARENA) * 2))
             end
             local arena = UPPER_TARGET_ARENA
             local offset = 0
@@ -383,11 +444,9 @@ local function FlushNAMETargets()
                         WRITER(arena, offset, id)
                         offset += ID_BYTES
                     end
-                    local body, bodyStart = queue[recordIndex][1], ID_BYTES
+                    local body = queue[recordIndex][1]
+                    local bodyBytes = len(body) - ID_BYTES
                     COMPRESSION_BODY
-                    local bodyBytes = len(body) - bodyStart
-                    copy(arena, offset, body, bodyStart, bodyBytes)
-                    offset += bodyBytes
                 end
                 index = runEnd + 1
             end
@@ -395,9 +454,7 @@ local function FlushNAMETargets()
             copy(payload, 0, arena, 0, offset)
             PASS_LISTS
             local ok, failure = pcall(NAME.FireClient, NAME, player, payloadPASS_ARGS)
-            if ok then
-                COMPRESSION_COMMIT
-            else
+            if not ok then
                 COMPRESSION_ABORT
                 UPPER_DROPPED += last - first + 1
                 ReportError(failure)
@@ -429,7 +486,7 @@ end)
         passArgs ..= (", list%d"):format(field)
     end
     local recordBytes = "len(queue[%1][1])"
-    if compressed then recordBytes ..= " + (CompressionWidths[queue[%1][2]] ~= nil and 1 or 0)" end
+    if compressed then recordBytes ..= " + (CompressionEvents[queue[%1][2]] ~= nil and 1 or 0)" end
     if name == "Unreliable" and maxPassArgs > 0 then
         for field = 3, maxPassArgs + 2 do recordBytes ..= (" + PassBytes(queue[%%1][%d])"):format(field) end
     end
@@ -438,15 +495,17 @@ end)
     source = string.gsub(source, "PASS_ARGS", passArgs)
     source = string.gsub(source, "COMPRESSION_DECL", compressed and 'local TargetCompression = setmetatable({}, { __mode = "k" })' or "")
     source = string.gsub(source, "COMPRESSION_STATE", compressed and [[-- Until the client says it is listening, packets can be lost, so every batch starts a new history.
-            local nextState = TargetCompression[player] or __nr_newHistory()]] or "")
-    source = string.gsub(source, "COMPRESSION_BODY", compressed and [[local widths = CompressionWidths[id]
-                    if widths ~= nil then
-                        body, nextState = __nr_compress(nextState, id, body, widths or nil, ID_BYTES, nil, queue[recordIndex].shared and queue[recordIndex])
-                        bodyStart = 0
-                    end]] or "")
-    source = string.gsub(source, "COMPRESSION_COMMIT", compressed and "if TargetCompression[player] then TargetCompression[player] = nextState end" or "")
+            local history = TargetCompression[player] or __nr_newHistory()]] or "")
+    local copyBody = [[copy(arena, offset, body, ID_BYTES, bodyBytes)
+                    offset += bodyBytes]]
+    source = string.gsub(source, "COMPRESSION_BODY", compressed and [[local event = CompressionEvents[id]
+                    if event ~= nil then
+                        offset = __nr_compressTarget(history, id, queue[recordIndex], ID_BYTES, bodyBytes, event, arena, offset)
+                    else
+                        ]] .. copyBody .. "\n                    end" or copyBody)
+    source = string.gsub(source, "SLACK", compressed and (" + %d"):format(maskBytes) or "")
     source = string.gsub(source, "COMPRESSION_ABORT", compressed and "if TargetCompression[player] then TargetCompression[player] = __nr_newHistory() end" or "")
-    source = string.gsub(source, "COMPRESSION_REMOVE", compressed and "TargetCompression[player] = nil" or "")
+    source = string.gsub(source, "COMPRESSION_REMOVE", compressed and "TargetCompression[player] = nil; LeaveBroadcast(player)" or "")
     source = string.gsub(source, "BYTE_LIMIT", byteLimit)
     source = string.gsub(source, "ID_BYTES", tostring(messageIdWidth.bytes))
     source = string.gsub(source, "WRITER", messageIdWidth.writer)
@@ -483,7 +542,7 @@ local function emitEventListener(
         end
     end
     if isServer and clientHistory then
-        addLine(lines, 1, "if payload == nil then TargetCompression[player] = __nr_newHistory(); return end")
+        addLine(lines, 1, "if payload == nil then TargetCompression[player] = __nr_newHistory(); LeaveBroadcast(player); Joining[player] = true; return end")
     end
     if isServer then
         addLine(lines, 1, "if not Admit(player, typeof(payload) == \"buffer\" and len(payload) or 0, 0) then return end")
@@ -594,7 +653,7 @@ local function emitEventListener(
     addLine(lines, 1, "if not ok then ReportError(failure) end")
     if recovers then
         -- The rest of the batch was lost, so any remembered value may be out of date.
-        addLine(lines, 1, "if failure ~= true then ReceiveCompression = nil; RequestHistory() end")
+        addLine(lines, 1, "if failure ~= true then ReceiveCompression, ReceiveBroadcast = __nr_newHistory(), __nr_newHistory(); RequestHistory() end")
     end
     addLine(lines, 0, "end)")
     if recovers then addLine(lines, 0, "RequestHistory()") end
@@ -1012,16 +1071,17 @@ local function generateRuntime(schema: Analyzer.AnalyzedSchema, isServer: boolea
     addLine(lines, 0, "")
 
     local hasCompression, clientHistory = false, false
+    local outgoingMaskBytes: number? = nil
     for _, info in messages do
         if info.message.compression ~= nil then
             hasCompression = true
             clientHistory = clientHistory or canReceiveEvent(info.message.from, false)
+            if canSendEvent(info.message.from, isServer) then outgoingMaskBytes = outgoingMaskBytes or 1 end
         end
     end
     if hasCompression then
         Compression.emit(lines)
-        addLine(lines, 0, "local CompressionWidths = {}")
-        if not isServer then addLine(lines, 0, "local ReceiveCompression = nil") end
+        if clientHistory and not isServer then addLine(lines, 0, "local ReceiveCompression, ReceiveBroadcast = __nr_newHistory(), __nr_newHistory()") end
         if clientHistory and not isServer then
             addLine(lines, 0, "local LastHistoryRequest = -math.huge")
             addLine(lines, 0, "-- An empty call asks the server to start this client's compression history again with full values.")
@@ -1032,7 +1092,7 @@ local function generateRuntime(schema: Analyzer.AnalyzedSchema, isServer: boolea
         end
         for _, info in messages do
             if info.message.compression ~= nil then
-                local widths: { any } = {}
+                local widths: { number } = {}
                 if info.message.compression ~= "Repeat" then
                     for _, param in info.serializedParams do
                         Utilities.collectSectionWidths(param.type, schema.structByName, widths)
@@ -1046,9 +1106,13 @@ local function generateRuntime(schema: Analyzer.AnalyzedSchema, isServer: boolea
                     if first == nil or Types.INTEGER_RANGES[Utilities.normalizeTypeKind(first.type.kind)] == nil then
                         error(("%s: Keyed compression needs an integer as the first value"):format(info.fullName))
                     end
-                    widths[1] = ("key = %d"):format(widths[1])
                 end
-                addLine(lines, 0, ("CompressionWidths[%d] = %s"):format(info.message.id, info.message.compression ~= "Repeat" and ("{" .. table.concat(widths, ", ") .. "}") or "false"))
+                if info.message.compression == "Repeat" then
+                    addLine(lines, 0, ("CompressionEvents[%d] = false"):format(info.message.id))
+                else
+                    local maskBytes = Compression.emitEvent(lines, info.message.id, widths, if info.message.compression == "Keyed" then widths[1] else 0)
+                    if outgoingMaskBytes ~= nil then outgoingMaskBytes = math.max(outgoingMaskBytes, maskBytes) end
+                end
             end
         end
     end
@@ -1061,7 +1125,7 @@ local function generateRuntime(schema: Analyzer.AnalyzedSchema, isServer: boolea
         schema.maxPassArgs.reliable,
         reliableMessageIdWidth,
         validateLevel,
-        hasCompression and not isServer
+        outgoingMaskBytes
     )
     emitQueue(
         lines,
@@ -1075,8 +1139,8 @@ local function generateRuntime(schema: Analyzer.AnalyzedSchema, isServer: boolea
 
 
     if isServer then
-        emitTargetQueue(lines, "Reliable", "MaxBatchBytes", schema.maxPassArgs.reliable, reliableMessageIdWidth, hasCompression)
-        emitTargetQueue(lines, "Unreliable", "MaxUnreliableBytes", schema.maxPassArgs.unreliable, unreliableMessageIdWidth, false)
+        emitTargetQueue(lines, "Reliable", "MaxBatchBytes", schema.maxPassArgs.reliable, reliableMessageIdWidth, outgoingMaskBytes)
+        emitTargetQueue(lines, "Unreliable", "MaxUnreliableBytes", schema.maxPassArgs.unreliable, unreliableMessageIdWidth)
     end
 
     for index = 1, #messages do
@@ -1246,9 +1310,6 @@ local function generateRuntime(schema: Analyzer.AnalyzedSchema, isServer: boolea
 
             if canEmitFire then
                 addLine(lines, 0, ("function %s.%s(%s): boolean"):format(symbol, methodName, allParamSignature))
-                if isServer and message.compression ~= nil then
-                    addLine(lines, 1, ("return %s.FireList(Players:GetPlayers()%s%s)"):format(symbol, #message.params > 0 and ", " or "", join(paramNames(message.params))))
-                else
                 if requestNeedsPassValidation then
                     addLine(
                         lines,
@@ -1329,7 +1390,7 @@ local function generateRuntime(schema: Analyzer.AnalyzedSchema, isServer: boolea
                 end
 
                 local byteLimit = message.category == "unreliable" and "MaxUnreliableBytes" or "MaxBatchBytes"
-                local compressionReserve = not isServer and message.compression ~= nil and 1 or 0
+                local compressionReserve = message.compression ~= nil and 1 or 0
                 addLine(lines, 1, ("if __nr_totalSize > %s then %s_DROPPED += 1; ReportError(\"NetRay outgoing message exceeds byte limit\"); return false end"):format(compressionReserve == 1 and "(MaxBatchBytes - 1)" or byteLimit, queueUpper))
                 if message.max ~= nil then
                     addLine(lines, 1, ("if __nr_totalSize - %d > %d then %s_DROPPED += 1; ReportError(%q); return false end"):format(messageIdWidth.bytes, message.max, queueUpper, info.fullName .. " exceeds max body bytes"))
@@ -1338,7 +1399,7 @@ local function generateRuntime(schema: Analyzer.AnalyzedSchema, isServer: boolea
                     -- Targeted messages flush after broadcasts, so an earlier Fire of this event has to leave now.
                     addLine(lines, 1, ("if %s_TARGET_IDS[%s] then Flush%s(); Flush%sTargets() end"):format(queueUpper, messageIdConst, queueName, queueName))
                 end
-                local batchReserve = hasCompression and not isServer and message.category == "reliable" and " + RELIABLE_QUEUE_SIZE + 1" or ""
+                local batchReserve = outgoingMaskBytes ~= nil and message.category == "reliable" and " + RELIABLE_QUEUE_SIZE + 1" or ""
                 local countsPassBytes = message.category == "unreliable" and categoryMaxPass > 0
                 if countsPassBytes then
                     -- Each empty slot costs a byte.
@@ -1418,8 +1479,8 @@ local function generateRuntime(schema: Analyzer.AnalyzedSchema, isServer: boolea
                         addLine(lines, 1, ("%s_QUEUE_PASS_%d[__nr_slot] = %s"):format(queueUpper, passIndex, passValueExpr))
                     end
                 end
+                if isServer and message.compression ~= nil then addLine(lines, 1, "RELIABLE_COMPRESSED = true") end
                 addLine(lines, 1, "return true")
-                end
                 addLine(lines, 0, "end")
                 addLine(lines, 0, "")
             end
@@ -1628,9 +1689,15 @@ local function generateRuntime(schema: Analyzer.AnalyzedSchema, isServer: boolea
                 end
                 decodeResultVars[#decodeResultVars + 1] = "nextOffset"
                 if message.compression ~= nil then
-                    if isServer then addLine(lines, 1, "local ReceiveCompression = decodeBudget.compression") end
                     addLine(lines, 1, "if offset >= payloadLength then error(ERR_BOUNDS) end")
                     addLine(lines, 1, "local mode = readu8(payload, offset)")
+                    if isServer then
+                        addLine(lines, 1, "local history = decodeBudget.compression")
+                        addLine(lines, 1, "if history == nil then history = __nr_newHistory(); decodeBudget.compression = history end")
+                    else
+                        addLine(lines, 1, "local history = ReceiveCompression")
+                        addLine(lines, 1, "if mode >= 4 then mode -= 4; history = ReceiveBroadcast end")
+                    end
                     addLine(lines, 1, ("local %s"):format(join(decodeResultVars)))
                     addLine(lines, 1, "if mode == 0 or mode == 3 then")
                     if message.max ~= nil then
@@ -1638,11 +1705,11 @@ local function generateRuntime(schema: Analyzer.AnalyzedSchema, isServer: boolea
                         addLine(lines, 2, ("if bodyEnd - offset - 1 > %d then error(ERR_BOUNDS) end"):format(message.max))
                     end
                     addLine(lines, 2, ("%s = %s(payload, payloadLength, offset + 1%s)"):format(join(decodeResultVars), decodeRequestName, decodeBudgetArg))
-                    addLine(lines, 2, ("ReceiveCompression = __nr_commitFull(ReceiveCompression, %s, payload, offset + 1, nextOffset, mode == 3)"):format(
-                        if message.compression == "Keyed" then ("__nr_baselineId(%d, payload, offset + 1, CompressionWidths[%d].key)"):format(message.id, message.id) else tostring(message.id)
+                    addLine(lines, 2, ("__nr_commitFull(history, %s, payload, offset + 1, nextOffset - offset - 1, mode == 3)"):format(
+                        if message.compression == "Keyed" then ("__nr_baselineId(%d, payload, offset + 1, CompressionEvents[%d].key)"):format(message.id, message.id) else tostring(message.id)
                     ))
                     addLine(lines, 1, "else")
-                    addLine(lines, 2, ("local body, incomingNext = __nr_decompress(ReceiveCompression, %d, payload, payloadLength, offset, CompressionWidths[%d] or nil)"):format(message.id, message.id))
+                    addLine(lines, 2, ("local body, incomingNext = __nr_decompress(history, %d, payload, offset, CompressionEvents[%d], mode)"):format(message.id, message.id))
                     addLine(lines, 2, if isServer then 'if body == nil then error("Missing compression baseline") end' else "if body == nil then RequestHistory(); return incomingNext end")
                     if message.max ~= nil then
                         addLine(lines, 2, ("if len(body) > %d then error(ERR_BOUNDS) end"):format(message.max))
@@ -1651,7 +1718,6 @@ local function generateRuntime(schema: Analyzer.AnalyzedSchema, isServer: boolea
                     addLine(lines, 2, "if nextOffset ~= len(body) then error(ERR_BOUNDS) end")
                     addLine(lines, 2, "nextOffset = incomingNext")
                     addLine(lines, 1, "end")
-                    if isServer then addLine(lines, 1, "decodeBudget.compression = ReceiveCompression") end
                 else
                     addLine(lines, 1, ("local %s = %s(payload, payloadLength, offset%s)"):format(join(decodeResultVars), decodeRequestName, decodeBudgetArg))
                 end

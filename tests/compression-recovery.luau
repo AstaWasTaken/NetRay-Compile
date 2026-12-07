@@ -55,7 +55,9 @@ local function check(link, name)
     for _, label in link.labels do assert(label == "two", name .. " led to an old label") end
     assert(link.states[#link.states] == "5,9,3" and link.labels[#link.labels] == "two", name .. " was never recovered from")
     assert(link.plain[#link.plain] == 5, name .. " blocked other events")
-    -- Recovered streams go back to sending only what changed.
+    -- Recovered streams go back to sending only what changed, once the shared history may restart.
+    link.wait(5)
+    link.server.State.FireAll(5, 9, 3); link.deliver()
     link.server.State.FireAll(6, 9, 3); link.server.StepReplication()
     assert(buffer.len(link.down[1][1]) == 7, name .. " left compression off")
 end
@@ -69,7 +71,7 @@ for _ = 1, 3 do link.server.Label.FireAll("two"); link.server.State.FireAll(1, 9
 table.move(ready, 1, #ready, 1, link.up)
 link.answer()
 check(link, "packets lost before loading")
-assert(#link.states == 5 and #link.warnings == 0, "a loading client must not miss later values")
+assert(#link.states == 6 and #link.warnings == 0, "a loading client must not miss later values")
 
 -- The failing batch is cut short, including a compressed record that the server has already remembered.
 for _, count in { 1, 3 } do
@@ -93,13 +95,45 @@ check(link, "an unknown event")
 link = connect()
 link.answer()
 link.server.State.FireAll(1, 2, 3); link.server.Label.FireAll("one"); link.deliver()
-local send = link.remote.FireClient
-link.remote.FireClient = function() error("send failed") end
-link.server.State.FireAll(1, 9, 3); link.server.Label.FireAll("two"); link.deliver()
-link.remote.FireClient = send
+local send = link.remote.FireAllClients
+link.remote.FireAllClients = function() error("send failed") end
+link.server.State.FireAll(1, 9, 3); link.server.Label.FireAll("two")
+assert(not pcall(link.deliver), "the shared packet was not used")
+link.remote.FireAllClients = send
 check(link, "a failed send")
-assert(#link.states == 5, "a failed send must not cost later values")
+assert(#link.states == 6, "a failed send must not cost later values")
 print("PASS compressed events recover after a missed packet")
+
+-- One player who keeps asking for full values must not cost the others theirs.
+local alice, bob = { IsA = function() return true end }, { IsA = function() return true end }
+local clock = 0
+local server, remotes, sent, services = loadRuntime(output.server, nil, { players = { alice, bob }, clock = function() return clock end, typeof = function(value)
+    return if value == alice or value == bob then "Instance" else type(value)
+end })
+local announce = remotes.NetRay_RELIABLE.OnServerEvent.callback
+announce(alice); announce(bob)
+local function update(value)
+    table.clear(sent)
+    server.State.FireAll(value, 2, 3); server.StepReplication()
+end
+update(1)
+assert(#sent == 1 and sent[1].target == nil and buffer.readu8(sent[1][1], 1) == 7, "players who are ready must share one packet")
+for step = 1, 49 do
+    clock = step / 10
+    announce(bob)
+    update(step + 1)
+    for _, packet in sent do
+        assert(buffer.readu8(packet[1], 1) == if packet.target == alice then 6 else 7, "a repeated request reached other players")
+    end
+    assert(#sent == 2)
+end
+clock = 5
+update(60)
+assert(#sent == 1 and buffer.readu8(sent[1][1], 1) == 7, "a waiting player must rejoin the shared packet")
+services.Players.PlayerRemoving.callback(bob)
+update(61)
+assert(#sent == 2, "a player who is leaving must not count as ready")
+print("PASS FireAll shares one packet")
 
 local oneWay = Compiler.compile("event State { From: Client, Call: SingleSync, Compression: Repeat, Data: u32 }")
 local _, _, sent = loadRuntime(oneWay.client)
@@ -126,7 +160,8 @@ event Moved { From: Server, Call: SingleSync, Compression: Keyed, Data: (Entity,
     local options = { players = players, clock = function() return now end, typeof = function(value)
         return if isPlayer[value] then "Instance" else type(value)
     end }
-    local server, serverRemotes, down = loadRuntime(schema.server, nil, options)
+    local server, serverRemotes, down, services = loadRuntime(schema.server, nil, options)
+    local sharedPackets, left = 0, {}
     math.randomseed(11)
     local function join()
         local player = { IsA = function(_, name) return name == "Player" end, expected = {}, received = {} }
@@ -137,19 +172,30 @@ event Moved { From: Server, Call: SingleSync, Compression: Keyed, Data: (Entity,
             client[name].On(function(...) table.insert(player.received, describe(name, ...)) end)
         end
         players[#players + 1] = player
+        services.Players.PlayerAdded.callback(player)
     end
     local function expect(player, name, ...) table.insert(player.expected, describe(name, ...)) end
     local function exchange()
         server.StepReplication()
-        for _, packet in down do packet.target.receive(packet[1]) end
+        for _, packet in down do
+            if packet.target then packet.target.receive(packet[1])
+            else sharedPackets += 1; for _, player in players do player.receive(packet[1]) end end
+        end
         table.clear(down)
         for _, player in players do
-            for _ = 1, #player.up do table.remove(player.up); serverRemotes.NetRay_RELIABLE.OnServerEvent.callback(player) end
+            -- Some requests take a while, as they do for a client that is still loading.
+            for _ = 1, if math.random(8) == 1 then #player.up else 0 do table.remove(player.up); serverRemotes.NetRay_RELIABLE.OnServerEvent.callback(player) end
         end
     end
     join()
     for step = 1, 600 do
-        if step % 60 == 0 and #players < 8 then join() end
+        now += 0.2
+        if step % 40 == 0 and #players < 8 then join() end
+        if step % 110 == 0 then
+            local player = table.remove(players, math.random(#players))
+            services.Players.PlayerRemoving.callback(player)
+            left[#left + 1] = player
+        end
         for _ = 1, math.random(0, 4) do
             local name = NAMES[math.random(#NAMES)]
             local values = if name == "Label" then { ("x"):rep(math.random(0, 3)) } else {}
@@ -170,9 +216,19 @@ event Moved { From: Server, Call: SingleSync, Compression: Keyed, Data: (Entity,
         end
         exchange()
     end
+    assert(sharedPackets > 100, "FireAll stopped sharing packets")
+    table.move(left, 1, #left, #players + 1, players)
     for index, player in players do
         assert(#player.warnings == 0 and #player.expected > 0, "player " .. index .. " warned")
-        assert(table.concat(player.expected, ";") == table.concat(player.received, ";"), "player " .. index .. " received other values")
+        -- Order is kept within each event, not between a FireAll of one and a Fire of another.
+        for _, name in NAMES do
+            local function only(list)
+                local result = {}
+                for _, entry in list do if entry:sub(1, #name) == name then result[#result + 1] = entry end end
+                return table.concat(result, ";")
+            end
+            assert(only(player.expected) == only(player.received), "player " .. index .. " received other values for " .. name)
+        end
     end
 end
 print("PASS shared compression keeps each player's values")

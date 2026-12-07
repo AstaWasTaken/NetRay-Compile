@@ -108,7 +108,7 @@ compressedServer.Value.FireAll("same value")
 compressedServer.StepReplication()
 for index=2,#compressedPackets do
     local packet=compressedPackets[index]
-    if packet.target == b then lateRemote.NetRay_RELIABLE.OnClientEvent.callback(packet[1]) end
+    if packet.target ~= a then lateRemote.NetRay_RELIABLE.OnClientEvent.callback(packet[1]) end
 end
 assert(lateValue == "same value", "new recipient needs full baseline")
 print("PASS repeat compression and late recipient baseline")
@@ -232,7 +232,7 @@ failingRemotes.NetRay_RELIABLE.FireClient=function(self,target,...)
 end
 failingRemotes.NetRay_RELIABLE.OnServerEvent.callback(a)
 failingRemotes.NetRay_RELIABLE.OnServerEvent.callback(b)
-failingServer.Value.FireAll("same value")
+failingServer.Value.FireList({a,b},"same value")
 failingServer.StepReplication()
 assert(#failingPackets==1 and failingPackets[1].target==b,"failed recipient suppressed other recipients")
 failTarget=false

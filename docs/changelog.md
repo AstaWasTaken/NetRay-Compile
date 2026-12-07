@@ -17,7 +17,7 @@ The binary format has changed. Regenerate Server, Client and Types together, and
 - `Compression: Fields` accepts `vector` and `cframe`, and compares each vector component and struct member separately.
 - Integers with a declared range use the smallest type that holds it: `u32(0..100)` is sent as 1 byte instead of 4. With `Validate = Off`, a value outside its range can now arrive as a different number.
 - Booleans and `optional` tags in one message share bytes instead of using one each. The [type system notes](/type-system#declared-ranges) list where this applies.
-- Compressed `FireAll`, `FireList` and `FireExcept` reuse the compressed result between players with the same history, which lowers server CPU.
+- `FireAll` on a compressed event builds one packet for all players instead of one each, so its cost no longer grows with the player count. `FireList` and `FireExcept` reuse the compressed result between players with the same history. See [baselines and cost](/runtime-model#baselines-and-cost).
 - Events with passthrough values no longer send a separate count for each message, saving 9 bytes per message before Roblox compression.
 - Mixing `FireAll` with `Fire`, `FireList` or `FireExcept` no longer splits batches. Order is kept within each event, but a `FireAll` and a targeted send of **different** events can now arrive in either order. See [queueing and batching](/runtime-model#queueing-and-batching).
 - Unreliable `Fire`, `FireList` and `FireExcept` are now batched per player and sent on the next flush instead of immediately. A failed remote call is counted and warned about instead of throwing from `Fire`.

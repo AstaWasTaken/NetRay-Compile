@@ -77,12 +77,14 @@ The first value, or the first member of a leading struct, must be an integer. It
 | Position and direction, all moving | 27.9 | 27.3 |
 | Four changing `i16` values | 13.3 | 14.1 |
 
-Server time rose from about 19 to 50–60 µs per frame. It also grows with the number of players, because `FireAll` on a compressed event builds a packet for each player.
+In the first two tests, sending with `FireAll` took about 24 µs of server time per frame instead of 18. Clients also spend more time reading compressed events. Prefer `FireAll` when everyone needs the update: it builds one packet for all players, while `FireList` and `FireExcept` build one for each recipient.
 
 ### Baselines and Cost
 
 - Client-to-server baselines reset for each flushed batch. A rejected batch cannot invalidate the next batch's baseline.
-- Server-to-client baselines persist per recipient once its Client module has loaded and announced itself. Until then each batch starts with full data. Disconnected players' state is removed.
+- `FireAll` keeps one set of baselines for all players and sends them the same packet. `Fire`, `FireList` and `FireExcept` keep a separate set per recipient.
+- A player starts using these baselines once its Client module has loaded and announced itself. Until then, each batch to that player starts with full data. Disconnected players' state is removed.
+- When a player joins the shared `FireAll` baselines, they restart, so the next update of each event or key is sent to everyone in full. This happens at most once every 5 seconds. Players waiting for it receive full data in their own packets.
 - If a client cannot decode a packet, it forgets its baselines and asks the server for full data, at most once per second. Compressed events that depend on a forgotten baseline are skipped until the full data arrives. Values lost with the failed packet are not resent.
 - A cache holds at most 4,096 baselines: one per event, or one per key for `Keyed`. When it is full, it is cleared and full values are sent again, so `Keyed` saves little if more keys than that are in use. An enabled `MaxBatchBytes` also caps cached body bytes.
 - Compression rejects passthrough/instance references and recursive payload types.

@@ -15,7 +15,7 @@ local Compiler = require(script:WaitForChild("Compiler"):WaitForChild("Compiler"
 local TOOLBAR_ID = "NetRay"
 local BUTTON_ID = "NetRayCompiler"
 local BUTTON_TOOLTIP = "Open NetRay local IDL compiler"
-local BUTTON_ICON = "rbxassetid://124739847262661"
+local BUTTON_ICON = "rbxassetid://85529525526877"
 
 local WIDGET_ID = "NetRayCompilerWidget"
 local WIDGET_TITLE = "NetRay Compiler"

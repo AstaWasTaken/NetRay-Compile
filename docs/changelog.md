@@ -4,9 +4,27 @@ title: Changelog
 
 # Changelog
 
-## Unreleased
+## v0.2.1 {#v0-2-1}
 
-The binary format has changed. Regenerate Server, Client and Types together, and do not mix them with modules from older versions. Schemas do not need changes.
+The binary format has changed. Regenerate Server, Client and Types together, and do not mix them with modules from older versions. Valid schemas do not need changes; see [migration](#migration-v0-2-1).
+
+### Performance
+
+Compared with v0.2.0 in Studio with one player, sending 20 messages per frame. Network use is measured after Roblox's own compression and shown for 1,200 messages per second.
+
+| Event | Network use | Server send time |
+| :-- | :-- | :-- |
+| Integers with declared ranges | 17.2 → 9.9 KB/s (-42%) | -19% |
+| One ID and 8 booleans | 10.7 → 6.2 KB/s (-42%) | -14% |
+| Optional values | 11.0 → 8.3 KB/s (-25%) | -7% |
+| Position, reliable `FireAll` | 22.1 → 20.8 KB/s (-6%) | -8% |
+| Position, reliable `Fire` | 23.3 → 20.8 KB/s (-11%) | -18% |
+| Position, unreliable `Fire` | 23.2 → 20.5 KB/s (-12%) | -39% |
+| `Compression: Fields`, `FireAll` | 8.8 → 8.0 KB/s (-9%) | -56% |
+| Movement, 3 of 4 entities idle: no compression → new `Keyed` | 34.8 → 13.9 KB/s (-60%) | +17% |
+| Entity stats: no compression → new `Keyed` | 13.7 → 8.5 KB/s (-38%) | +10% |
+
+With 50 simulated players outside Roblox, `FireAll` with `Compression: Fields` took about 2 µs of server time per message instead of 217 µs (-99%), and reliable `FireList` took 42% less. These figures leave out Roblox's own sending cost. Results depend on your data.
 
 ### Added
 
@@ -43,6 +61,14 @@ The binary format has changed. Regenerate Server, Client and Types together, and
 - A remote call that threw caused its batch to be sent again with every passthrough value missing.
 - Parameter names such as `player`, `len` or `create` no longer break generated code.
 - Generated modules no longer contain unused skip and encode functions.
+
+### Migration {#migration-v0-2-1}
+
+1. Regenerate and replace **Server, Client and Types together** with v0.2.1.
+2. Fix any new compile errors. They point to schema mistakes that earlier versions accepted.
+3. If you use `Validate = Off`, check client numbers in your handlers or switch to `Basic`. Range checks no longer run when receiving.
+4. If you send single unreliable messages over 900 bytes, set `option MaxUnreliableBytes = 1000;`.
+5. Do not rely on the order between a `FireAll` of one event and a `Fire` of a different event.
 
 ## v0.2.0 {#v0-2-0}
 

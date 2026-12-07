@@ -6,7 +6,7 @@ local Utilities = require("../src/generator/Utilities")
 local luau = require("@lune/luau")
 local fs = require("@lune/fs")
 
-assert(Compiler.version == "0.2.0")
+assert(Compiler.version == "0.2.1")
 local source = "struct Pose { x: f32, y: f32 } event Value { Data: Pose }"
 local schema = Analyzer.analyze(Parser.parse(Lexer.lex(source)), "NetRay")
 assert(schema.validateLevel == "Off")

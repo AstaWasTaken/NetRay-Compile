@@ -3,7 +3,7 @@ local roblox = require("@lune/roblox")
 local luau = require("@lune/luau")
 local Compiler = require("../src/Compiler")
 
-local model = roblox.deserializeModel(fs.readFile("dist/NetRayCompilerPlugin-v0.2.0.rbxm"))
+local model = roblox.deserializeModel(fs.readFile("dist/NetRayCompilerPlugin-v0.2.1.rbxm"))
 assert(#model == 1)
 local plugin = model[1]
 assert(plugin.RunContext == roblox.Enum.RunContext.Plugin)
@@ -26,6 +26,7 @@ for _, schema in {
     event State { From: Both, Compression: Fields, Data: (u32, u32, u32) }
     event Label { From: Both, Compression: Repeat, Rate: 5, Max: 256, Data: string<200> }
     function Echo(string value) -> (string value);]],
+    "event Health { From: Server, Compression: Keyed, Data: (u16, u8, u8) }",
 } do
     local actual, expected = mirrored.compile(schema), Compiler.compile(schema)
     for _, side in {"server", "client", "types"} do

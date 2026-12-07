@@ -1,6 +1,6 @@
 <img width="5391" height="1167" alt="NetRay Compiler" src="https://github.com/user-attachments/assets/a4235325-fe07-4630-8053-6990c06b8241" />
 
-# NetRay Compiler v0.2.0 [BETA]
+# NetRay Compiler v0.2.1 [BETA]
 
 Compile IDL schemas into typed Roblox Luau networking modules through the Studio plugin or CLI.
 
@@ -9,14 +9,14 @@ Compile IDL schemas into typed Roblox Luau networking modules through the Studio
 - [Getting started](docs/getting-started.md)
 - [Schema reference](docs/schema-reference.md) and [options](docs/options.md)
 - [Generated API](docs/generated-api.md) and [runtime model](docs/runtime-model.md)
-- [v0.2.0 changes and migration](docs/changelog.md)
+- [v0.2.1 changes and migration](docs/changelog.md)
 
 ## Compile
 
 Install the [Studio plugin](https://create.roblox.com/store/asset/100322227279356/NetRayCompilerPlugin), or use a published CLI release:
 
 ```sh
-rokit add AstaWasTaken/NetRay-Compile@v0.2.0 netray
+rokit add AstaWasTaken/NetRay-Compile@v0.2.1 netray
 netray compile path/to/schema.idl --out-dir generated --scope NetRay
 ```
 
@@ -49,11 +49,11 @@ event Message {
 - Reliable events can opt into repeat, field-mask or per-entity compression.
 - Batch, receive, decode-work, polling, and per-event limits are optional.
 
-**Defaults remain unchanged:** validation and type branding are off, top-level struct callbacks use `DecodeStruct = Locals`, and new limits and compression stay disabled unless configured.
+**Defaults:** validation and type branding are off, and top-level struct callbacks use `DecodeStruct = Locals`. Compression and receive limits are off unless configured. Batches hold at most 65,535 messages, and unreliable packets at most 900 bytes.
 
 ## Upgrading
 
-Generate and replace **Server, Client and Types together**. v0.2.0 changes some bounded-length encodings; older generated modules must not be mixed with new output. Polling loops now receive an index before their payload arguments. See the [changelog](docs/changelog.md).
+Generate and replace **Server, Client and Types together**. v0.2.1 changes the binary format, so older generated modules must not be mixed with new output. If you are upgrading from v0.1.x, polling loops also receive an index before their payload arguments. See the [changelog](docs/changelog.md).
 
 ## Contributing
 

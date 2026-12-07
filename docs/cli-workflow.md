@@ -1,11 +1,11 @@
 # CLI Workflow
 
-The CLI and Studio plugin use the same compiler. v0.2.0 output includes production runtime modules and a record of the input used to generate them.
+The CLI and Studio plugin use the same compiler. Output includes production runtime modules and a record of the input used to generate them.
 
 ## Install a Published Release
 
 ```sh
-rokit add AstaWasTaken/NetRay-Compile@v0.2.0 netray
+rokit add AstaWasTaken/NetRay-Compile@v0.2.1 netray
 netray compile path/to/schema.idl --out-dir generated --scope NetRay
 ```
 

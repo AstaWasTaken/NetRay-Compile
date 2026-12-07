@@ -20,7 +20,7 @@ export type CompileResult = {
 	},
 }
 
-local VERSION = "0.2.0"
+local VERSION = "0.2.1"
 
 local FORBIDDEN_PATTERNS = {
 	"string.pack",

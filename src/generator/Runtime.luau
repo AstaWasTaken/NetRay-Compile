@@ -1,7 +1,7 @@
 --!strict
 -- Name: Runtime
 -- Purpose: Runtime code generation (queues, listeners, dispatch, preamble)
-local Version = "0.2.0"
+local Version = "0.2.1"
 local Ast = require("../idl/Ast")
 local Analyzer = require("../idl/Analyzer")
 local Types = require("./Types")

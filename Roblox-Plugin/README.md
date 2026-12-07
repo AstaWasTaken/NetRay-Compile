@@ -1,4 +1,4 @@
-# NetRay Studio Plugin v0.2.0
+# NetRay Studio Plugin v0.2.1
 
 The plugin compiles IDL locally and writes `Server`, `Client`, `Types`, and a commented `Schema` reference under `ReplicatedStorage/NetRay`.
 

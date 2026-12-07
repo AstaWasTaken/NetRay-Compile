@@ -38,7 +38,7 @@ Matching ModuleScripts are updated in place. A missing output folder or module i
 
 The plugin compiler mirrors `src/`; only its module imports differ for Studio. Build it using the [repository instructions](https://github.com/AstaWasTaken/NetRay-Compile/blob/main/Roblox-Plugin/README.md).
 
-Updating the plugin does not regenerate code already in a place. Recompile each schema and replace Server, Client and Types together. Check the generated version header and the [v0.2.0 migration notes](/changelog#v0-2-0).
+Updating the plugin does not regenerate code already in a place. Recompile each schema and replace Server, Client and Types together. Check the generated version header and the [v0.2.1 migration notes](/changelog#v0-2-1).
 
 ## Common Errors
 

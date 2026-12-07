@@ -1,6 +1,6 @@
 # Getting Started
 
-NetRay Compiler v0.2.0 generates matching Server, Client and Types modules from one IDL schema. You can compile through the Studio plugin or the local CLI.
+NetRay Compiler v0.2.1 generates matching Server, Client and Types modules from one IDL schema. You can compile through the Studio plugin or the local CLI.
 
 ## Install
 
@@ -13,7 +13,7 @@ Install [NetRayCompilerPlugin](https://create.roblox.com/store/asset/10032222727
 Install a published CLI release through Rokit:
 
 ```sh
-rokit add AstaWasTaken/NetRay-Compile@v0.2.0 netray
+rokit add AstaWasTaken/NetRay-Compile@v0.2.1 netray
 netray compile path/to/schema.idl --out-dir generated --scope NetRay
 ```
 
@@ -77,6 +77,6 @@ A scope such as `Combat` names the remotes `Combat_RELIABLE`, `Combat_UNRELIABLE
 
 ## Updating an Existing Game
 
-Regenerate and replace Server, Client and Types as a matching set. v0.2.0 changes some binary encodings and polling iterator arguments. Existing schemas do not need new limits added. See the [v0.2.0 migration notes](/changelog#v0-2-0).
+Regenerate and replace Server, Client and Types as a matching set. v0.2.1 changes the binary format, and some invalid schemas that used to compile are now rejected. See the [v0.2.1 migration notes](/changelog#v0-2-1).
 
 Continue with the [schema reference](/schema-reference), [generated API](/generated-api), [options](/options), or [CLI workflow](/cli-workflow).

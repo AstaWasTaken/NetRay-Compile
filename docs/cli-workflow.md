@@ -5,7 +5,7 @@ The CLI and Studio plugin use the same compiler. Output includes production runt
 ## Install a Published Release
 
 ```sh
-rokit add AstaWasTaken/NetRay-Compile@v0.2.1 netray
+rokit add AstaWasTaken/NetRay-Compile@0.2.1 netray
 netray compile path/to/schema.idl --out-dir generated --scope NetRay
 ```
 

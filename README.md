@@ -16,7 +16,7 @@ Compile IDL schemas into typed Roblox Luau networking modules through the Studio
 Install the [Studio plugin](https://create.roblox.com/store/asset/100322227279356/NetRayCompilerPlugin), or use a published CLI release:
 
 ```sh
-rokit add AstaWasTaken/NetRay-Compile@v0.2.1 netray
+rokit add AstaWasTaken/NetRay-Compile@0.2.1 netray
 netray compile path/to/schema.idl --out-dir generated --scope NetRay
 ```
 
